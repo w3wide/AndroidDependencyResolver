@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.w3wide"
-version = "0.1.0" // x-release-please-version
+version = "0.1.1" // x-release-please-version
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11

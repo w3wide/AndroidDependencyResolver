@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/w3wide/AndroidDependencyResolver/compare/v0.1.0...v0.1.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **pom:** escape closing brace in property regex for Android ICU ([f17d4fa](https://github.com/w3wide/AndroidDependencyResolver/commit/f17d4fa0621526fe65d88cec35a499ccfd50d031))
+
 ## 0.1.0 (2026-12-31)
 
 
