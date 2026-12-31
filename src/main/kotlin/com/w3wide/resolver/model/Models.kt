@@ -10,6 +10,19 @@ data class ModuleKey(
     override fun toString(): String = "$groupId:$artifactId"
 }
 
+data class ArtifactKey(
+    val groupId: String,
+    val artifactId: String,
+    val classifier: String? = null,
+    val extension: String? = null
+) {
+    override fun toString(): String {
+        val base = "$groupId:$artifactId"
+        val withClassifier = if (classifier.isNullOrBlank()) base else "$base:$classifier"
+        return if (extension.isNullOrBlank()) withClassifier else "$withClassifier@$extension"
+    }
+}
+
 data class Coordinate(
     val groupId: String,
     val artifactId: String,
@@ -20,6 +33,14 @@ data class Coordinate(
     val moduleKey: ModuleKey
         get() = ModuleKey(groupId, artifactId)
 
+    val artifactKey: ArtifactKey
+        get() = ArtifactKey(
+            groupId = groupId,
+            artifactId = artifactId,
+            classifier = classifier?.takeIf { it.isNotBlank() },
+            extension = extension?.takeIf { it.isNotBlank() }
+        )
+
     val groupPath: String
         get() = groupId.replace('.', '/')
 
@@ -27,7 +48,7 @@ data class Coordinate(
         get() = version.endsWith("-SNAPSHOT", ignoreCase = true)
 
     fun metadataPath(ext: String, resolvedVersion: String = version): String =
-        "$groupPath/$artifactId/$resolvedVersion/$artifactId-$resolvedVersion.$ext"
+        "$groupPath/$artifactId/$version/$artifactId-$resolvedVersion.$ext"
 
     fun artifactPath(
         ext: String = extension ?: "jar",
@@ -35,7 +56,7 @@ data class Coordinate(
         resolvedVersion: String = version
     ): String {
         val suffix = if (cls.isNullOrBlank()) "" else "-$cls"
-        return "$groupPath/$artifactId/$resolvedVersion/$artifactId-$resolvedVersion$suffix.$ext"
+        return "$groupPath/$artifactId/$version/$artifactId-$resolvedVersion$suffix.$ext"
     }
 
     fun mavenMetadataPath(): String = "$groupPath/$artifactId/maven-metadata.xml"

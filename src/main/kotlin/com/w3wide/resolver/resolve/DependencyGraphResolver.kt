@@ -11,6 +11,7 @@ import com.w3wide.resolver.metadata.PomModel
 import com.w3wide.resolver.metadata.PomModelMerger
 import com.w3wide.resolver.metadata.PomParser
 import com.w3wide.resolver.metadata.VariantSelector
+import com.w3wide.resolver.model.ArtifactKey
 import com.w3wide.resolver.model.Coordinate
 import com.w3wide.resolver.model.Exclusion
 import com.w3wide.resolver.model.MetadataSource
@@ -23,6 +24,7 @@ import com.w3wide.resolver.model.ResolutionWarning
 import com.w3wide.resolver.model.ResolvedArtifact
 import com.w3wide.resolver.repo.MavenRepository
 import com.w3wide.resolver.repo.SmartRepoRouter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -44,7 +46,8 @@ internal class DependencyGraphResolver(
     private val listener: ResolutionListener?
 ) {
     private val warnings = CopyOnWriteArrayList<ResolutionWarning>()
-    private val resolvedNodes = ConcurrentHashMap<ModuleKey, ResolvedNode>()
+    private val resolvedNodes = ConcurrentHashMap<ArtifactKey, ResolvedNode>()
+    private val moduleConstraints = ConcurrentHashMap<ModuleKey, String>()
     private val pomCache = ConcurrentHashMap<String, PomModel>()
     private val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
 
@@ -68,11 +71,11 @@ internal class DependencyGraphResolver(
         val startMs = System.currentTimeMillis()
         val rootCoord = resolveDynamicVersion(rootInput)
         val queue = ArrayDeque<Pair<Coordinate, Set<Exclusion>>>()
-        val queuedVersions = mutableMapOf<ModuleKey, String>()
+        val queuedVersions = mutableMapOf<ArtifactKey, String>()
         val rootExclusions = globalExclusions.toSet()
 
         queue.add(rootCoord to rootExclusions)
-        queuedVersions[rootCoord.moduleKey] = rootCoord.version
+        queuedVersions[rootCoord.artifactKey] = rootCoord.version
 
         var isRootStep = true
         while (queue.isNotEmpty()) {
@@ -108,17 +111,17 @@ internal class DependencyGraphResolver(
                         continue
                     }
 
-                    val existingVersion = queuedVersions[resolvedDepCoord.moduleKey]
+                    val existingVersion = queuedVersions[resolvedDepCoord.artifactKey]
                     if (existingVersion != null) {
                         if (MavenVersion.compareAndroidFirst(resolvedDepCoord.version, existingVersion) > 0) {
-                            queuedVersions[resolvedDepCoord.moduleKey] = resolvedDepCoord.version
+                            queuedVersions[resolvedDepCoord.artifactKey] = resolvedDepCoord.version
                             val mergedExclusions = exclusions + dep.exclusions
                             queue.add(resolvedDepCoord to mergedExclusions)
                         }
                         continue
                     }
 
-                    queuedVersions[resolvedDepCoord.moduleKey] = resolvedDepCoord.version
+                    queuedVersions[resolvedDepCoord.artifactKey] = resolvedDepCoord.version
                     val mergedExclusions = exclusions + dep.exclusions
                     queue.add(resolvedDepCoord to mergedExclusions)
                 }
@@ -153,7 +156,7 @@ internal class DependencyGraphResolver(
             return null to exclusions
         }
 
-        val existing = resolvedNodes[coord.moduleKey]
+        val existing = resolvedNodes[coord.artifactKey]
         if (existing != null && MavenVersion.compareAndroidFirst(coord.version, existing.version) <= 0) {
             return existing to exclusions
         }
@@ -175,20 +178,32 @@ internal class DependencyGraphResolver(
             MetadataSource.MAVEN_POM -> handlePomMetadata(coord, lookup, isRoot, exclusions, redirectDepth)
         } ?: return null to exclusions
 
-        resolvedNodes.compute(node.artifact.coordinate.moduleKey) { _, prev ->
+        resolvedNodes.compute(node.artifact.coordinate.artifactKey) { _, prev ->
             if (prev == null || MavenVersion.compareAndroidFirst(node.version, prev.version) > 0) node else prev
         }
-        if (coord.moduleKey != node.artifact.coordinate.moduleKey) {
-            resolvedNodes.remove(coord.moduleKey)
+        if (coord.artifactKey != node.artifact.coordinate.artifactKey) {
+            resolvedNodes.remove(coord.artifactKey)
         }
         return node to exclusions
+    }
+
+    private suspend fun resolveSnapshotFileVersion(repo: MavenRepository, coord: Coordinate): String {
+        if (!coord.isSnapshot) return coord.version
+        val res = fetcher.fetchText(repo, coord.snapshotMetadataPath(), isDynamic = true)
+        if (res is FetchResult.Found) {
+            val parsed = runCatching { MavenMetadataParser.parse(res.value) }.getOrNull()
+            val timestamped = parsed?.resolveSnapshotVersion(coord.version)
+            if (!timestamped.isNullOrBlank()) return timestamped
+        }
+        return coord.version
     }
 
     private suspend fun fetchMetadata(coord: Coordinate): MetadataLookup {
         val attempts = linkedMapOf<String, Int>()
         val repos = router.rank(coord)
         for (repo in repos) {
-            val modulePath = coord.metadataPath("module")
+            val fileVersion = resolveSnapshotFileVersion(repo, coord)
+            val modulePath = coord.metadataPath("module", resolvedVersion = fileVersion)
             val moduleRes = fetcher.fetchText(repo, modulePath, isDynamic = coord.isSnapshot)
             if (moduleRes is FetchResult.Found) {
                 return MetadataLookup(repo, MetadataSource.GRADLE_MODULE, moduleRes.value, moduleRes.url)
@@ -197,7 +212,7 @@ internal class DependencyGraphResolver(
                 attempts["${repo.name}:module"] = moduleRes.statusCode
             }
 
-            val pomPath = coord.metadataPath("pom")
+            val pomPath = coord.metadataPath("pom", resolvedVersion = fileVersion)
             val pomRes = fetcher.fetchText(repo, pomPath, isDynamic = coord.isSnapshot)
             if (pomRes is FetchResult.Found) {
                 return MetadataLookup(repo, MetadataSource.MAVEN_POM, pomRes.value, pomRes.url)
@@ -261,12 +276,28 @@ internal class DependencyGraphResolver(
             coord.artifactPath(ext = ext)
         }
 
+        for (constraint in variant.dependencyConstraints) {
+            val cv = constraint.version?.preferredVersion() ?: continue
+            moduleConstraints.putIfAbsent(ModuleKey(constraint.group, constraint.module), cv)
+        }
+
         val deps = variant.dependencies.mapNotNull { dep ->
-            val version = dep.version?.preferredVersion()
+            val category = dep.attributes["org.gradle.category"] as? String
+            val depVersion = dep.version?.preferredVersion()
                 ?: variant.dependencyConstraints
                     .firstOrNull { it.group == dep.group && it.module == dep.module }
                     ?.version?.preferredVersion()
-                ?: return@mapNotNull null
+                ?: moduleConstraints[ModuleKey(dep.group, dep.module)]
+
+            if (category == "platform" || category == "enforced-platform") {
+                if (depVersion != null) {
+                    val bomCoord = Coordinate(dep.group, dep.module, depVersion)
+                    importModulePlatformConstraints(bomCoord, lookup.repository)
+                }
+                return@mapNotNull null
+            }
+
+            val version = depVersion ?: return@mapNotNull null
 
             val selector = dep.artifactSelector
             NormalizedDependency(
@@ -318,7 +349,8 @@ internal class DependencyGraphResolver(
         }
 
         val ext = coord.extension ?: effective.extension
-        val relativeDownloadPath = coord.artifactPath(ext = ext, cls = coord.classifier)
+        val fileVersion = resolveSnapshotFileVersion(lookup.repository, coord)
+        val relativeDownloadPath = coord.artifactPath(ext = ext, cls = coord.classifier, resolvedVersion = fileVersion)
         val artifact = ResolvedArtifact(
             coordinate = coord,
             extension = ext,
@@ -402,7 +434,7 @@ internal class DependencyGraphResolver(
             val bv = PomModelMerger.substituteProperties(entry.version, properties) ?: continue
             val bomCoord = Coordinate(bg, ba, bv)
             val bomXml = fetchPomXml(bomCoord, preferredRepo) ?: continue
-            val bomEffective = runCatching {
+            val bomEffective = try {
                 buildEffectivePom(
                     coord = bomCoord,
                     preferredRepo = bomXml.first,
@@ -411,7 +443,11 @@ internal class DependencyGraphResolver(
                     visitedChain = visitedChain.toMutableSet(),
                     childProperties = emptyMap()
                 )
-            }.getOrNull() ?: continue
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: ResolutionError) {
+                continue
+            }
             for ((k, v) in bomEffective.dependencyManagement) {
                 importedBomMgmt.putIfAbsent(k, v)
             }
@@ -492,6 +528,33 @@ internal class DependencyGraphResolver(
             }
         }
         throw ResolutionError.NotFound(coord, attempts)
+    }
+
+    private suspend fun importModulePlatformConstraints(
+        bomCoord: Coordinate,
+        preferredRepo: MavenRepository
+    ) {
+        val pomXml = fetchPomXml(bomCoord, preferredRepo) ?: return
+        val bomEffective = try {
+            buildEffectivePom(
+                coord = bomCoord,
+                preferredRepo = pomXml.first,
+                rawXml = pomXml.second,
+                sourceUrl = pomXml.third,
+                visitedChain = mutableSetOf(),
+                childProperties = emptyMap()
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: ResolutionError) {
+            return
+        }
+        for ((_, managed) in bomEffective.dependencyManagement) {
+            val g = managed.groupId ?: continue
+            val a = managed.artifactId ?: continue
+            val v = managed.version?.takeIf { it.isNotBlank() } ?: continue
+            moduleConstraints.putIfAbsent(ModuleKey(g, a), v)
+        }
     }
 
     private suspend fun downloadAll(
