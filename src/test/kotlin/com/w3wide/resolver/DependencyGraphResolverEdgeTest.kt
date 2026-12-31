@@ -1,0 +1,177 @@
+package com.w3wide.resolver
+
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import java.nio.file.Files
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class DependencyGraphResolverEdgeTest {
+    @Test
+    fun `handles relocation and global exclusions cleanly`() = runTest {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/com/example/old/1.0/old-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/old/1.0/old-1.0.pom" -> MockResponse().setBody(
+                    """
+                    <project>
+                      <groupId>com.example</groupId>
+                      <artifactId>old</artifactId>
+                      <version>1.0</version>
+                      <distributionManagement>
+                        <relocation>
+                          <groupId>com.example</groupId>
+                          <artifactId>newlib</artifactId>
+                          <version>2.0</version>
+                        </relocation>
+                      </distributionManagement>
+                    </project>
+                    """.trimIndent()
+                )
+                "/com/example/newlib/2.0/newlib-2.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/newlib/2.0/newlib-2.0.pom" -> MockResponse().setBody(
+                    """
+                    <project>
+                      <groupId>com.example</groupId>
+                      <artifactId>newlib</artifactId>
+                      <version>2.0</version>
+                      <dependencies>
+                        <dependency>
+                          <groupId>org.skipme</groupId>
+                          <artifactId>unwanted</artifactId>
+                          <version>1.0</version>
+                        </dependency>
+                      </dependencies>
+                    </project>
+                    """.trimIndent()
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val resolver = AndroidResolver.create {
+                clearDefaultRepositories()
+                addRepository("local", server.url("/").toString())
+                exclude("org.skipme")
+            }
+            val result = resolver.resolve("com.example:old:1.0")
+            assertEquals(1, result.artifacts.size)
+            assertEquals("newlib", result.artifacts.first().coordinate.artifactId)
+            assertEquals("2.0", result.artifacts.first().coordinate.version)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `respects skipTransitive flag and resolves highest version on conflict`() = runTest {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/com/example/root/1.0/root-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/root/1.0/root-1.0.pom" -> MockResponse().setBody(
+                    """
+                    <project>
+                      <groupId>com.example</groupId>
+                      <artifactId>root</artifactId>
+                      <version>1.0</version>
+                      <dependencies>
+                        <dependency><groupId>com.example</groupId><artifactId>a</artifactId><version>1.0</version></dependency>
+                        <dependency><groupId>com.example</groupId><artifactId>shared</artifactId><version>1.0</version></dependency>
+                      </dependencies>
+                    </project>
+                    """.trimIndent()
+                )
+                "/com/example/a/1.0/a-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/a/1.0/a-1.0.pom" -> MockResponse().setBody(
+                    """
+                    <project>
+                      <groupId>com.example</groupId>
+                      <artifactId>a</artifactId>
+                      <version>1.0</version>
+                      <dependencies>
+                        <dependency><groupId>com.example</groupId><artifactId>shared</artifactId><version>2.5</version></dependency>
+                      </dependencies>
+                    </project>
+                    """.trimIndent()
+                )
+                "/com/example/shared/1.0/shared-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/shared/1.0/shared-1.0.pom" -> MockResponse().setBody(
+                    "<project><groupId>com.example</groupId><artifactId>shared</artifactId><version>1.0</version></project>"
+                )
+                "/com/example/shared/2.5/shared-2.5.module" -> MockResponse().setResponseCode(404)
+                "/com/example/shared/2.5/shared-2.5.pom" -> MockResponse().setBody(
+                    "<project><groupId>com.example</groupId><artifactId>shared</artifactId><version>2.5</version></project>"
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val skipResolver = AndroidResolver.create {
+                clearDefaultRepositories()
+                addRepository("local", server.url("/").toString())
+                skipTransitive = true
+            }
+            val skipped = skipResolver.resolve("com.example:root:1.0")
+            assertEquals(1, skipped.artifacts.size)
+
+            val fullResolver = AndroidResolver.create {
+                clearDefaultRepositories()
+                addRepository("local", server.url("/").toString())
+            }
+            val full = fullResolver.resolve("com.example:root:1.0")
+            val shared = full.artifacts.firstOrNull { it.coordinate.artifactId == "shared" }
+            assertTrue(shared != null && shared.coordinate.version == "2.5")
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `detects cyclic parent pom without hanging`() = runTest {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/com/example/cycA/1.0/cycA-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/cycA/1.0/cycA-1.0.pom" -> MockResponse().setBody(
+                    """
+                    <project>
+                      <parent><groupId>com.example</groupId><artifactId>cycB</artifactId><version>1.0</version></parent>
+                      <groupId>com.example</groupId><artifactId>cycA</artifactId><version>1.0</version>
+                    </project>
+                    """.trimIndent()
+                )
+                "/com/example/cycB/1.0/cycB-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/cycB/1.0/cycB-1.0.pom" -> MockResponse().setBody(
+                    """
+                    <project>
+                      <parent><groupId>com.example</groupId><artifactId>cycA</artifactId><version>1.0</version></parent>
+                      <groupId>com.example</groupId><artifactId>cycB</artifactId><version>1.0</version>
+                    </project>
+                    """.trimIndent()
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val outDir = Files.createTempDirectory("adr-cyc").toFile()
+            val resolver = AndroidResolver.create {
+                clearDefaultRepositories()
+                addRepository("local", server.url("/").toString())
+            }
+            val result = runCatching { resolver.resolveAndDownload("com.example:cycA:1.0", outDir) }
+            assertTrue(result.isFailure)
+            outDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+}
