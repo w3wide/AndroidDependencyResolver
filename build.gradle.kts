@@ -34,10 +34,12 @@ dependencies {
 tasks.test {
     useJUnitPlatform()
     val runLive = project.findProperty("runLiveTests")?.toString()?.toBoolean() == true
+    val runFuzz = project.findProperty("runFuzzTests")?.toString()?.toBoolean() == true
     systemProperty("runLiveTests", runLive.toString())
+    systemProperty("runFuzzTests", runFuzz.toString())
     testLogging {
         events("passed", "skipped", "failed")
-        showStandardStreams = runLive
+        showStandardStreams = runLive || runFuzz
     }
 }
 
