@@ -67,10 +67,11 @@ class HttpFetcher(
     suspend fun downloadFile(
         repository: MavenRepository,
         relativePath: String,
-        outputFile: File? = null
+        outputFile: File? = null,
+        isDynamic: Boolean = false
     ): FetchResult<Pair<File, String?>> = withContext(Dispatchers.IO) {
         val url = repository.urlFor(relativePath)
-        val cached = cache?.getCachedFile(repository, relativePath, forceRefresh)
+        val cached = cache?.getCachedFile(repository, relativePath, forceRefresh, isDynamic)
         if (cached != null) {
             val finalFile = if (outputFile != null) copyToOutput(cached, outputFile) else cached
             val sha = ArtifactCache.digest(finalFile, "SHA-256")
@@ -80,7 +81,8 @@ class HttpFetcher(
         val request = buildRequest(repository, url)
         val downloaded = execute(request).use { response ->
             when {
-                response.code == 404 -> return@withContext FetchResult.NotFound(url, 404)
+                response.code == 404 || response.code == 401 || response.code == 403 ->
+                    return@withContext FetchResult.NotFound(url, response.code)
                 !response.isSuccessful -> throw ResolutionError.Network(url, response.code)
                 else -> {
                     val body = response.body
@@ -93,8 +95,9 @@ class HttpFetcher(
                     } else {
                         val dest = outputFile
                             ?: throw IllegalArgumentException("Either cacheDir or outputFile must be provided")
-                        dest.parentFile?.mkdirs()
-                        val temp = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.tmp")
+                        val parent = dest.parentFile ?: File(".")
+                        parent.mkdirs()
+                        val temp = File.createTempFile("${dest.name}.", ".tmp", parent)
                         try {
                             body.byteStream().use { input ->
                                 temp.outputStream().use { output -> input.copyTo(output) }
@@ -114,7 +117,7 @@ class HttpFetcher(
         val sha256 = ArtifactCache.digest(downloaded, "SHA-256")
         if (verifyChecksums) {
             try {
-                verifyRemoteChecksum(repository, relativePath, downloaded, sha256)
+                verifyRemoteChecksum(repository, relativePath, downloaded, sha256, isDynamic)
             } catch (t: Throwable) {
                 downloaded.delete()
                 throw t
@@ -133,10 +136,11 @@ class HttpFetcher(
         repository: MavenRepository,
         relativePath: String,
         file: File,
-        localSha256: String
+        localSha256: String,
+        isDynamic: Boolean
     ) {
         val url = repository.urlFor(relativePath)
-        val sha256Result = fetchText(repository, "$relativePath.sha256", isDynamic = false)
+        val sha256Result = fetchText(repository, "$relativePath.sha256", isDynamic = isDynamic)
         if (sha256Result is FetchResult.Found) {
             val expected = sha256Result.value.trim().split(Regex("\\s+")).firstOrNull()?.lowercase()
             if (!expected.isNullOrEmpty() && expected != localSha256.lowercase()) {
@@ -146,7 +150,7 @@ class HttpFetcher(
             return
         }
 
-        val sha1Result = fetchText(repository, "$relativePath.sha1", isDynamic = false)
+        val sha1Result = fetchText(repository, "$relativePath.sha1", isDynamic = isDynamic)
         if (sha1Result is FetchResult.Found) {
             val expected = sha1Result.value.trim().split(Regex("\\s+")).firstOrNull()?.lowercase()
             if (!expected.isNullOrEmpty()) {
@@ -160,8 +164,9 @@ class HttpFetcher(
     }
 
     private fun copyToOutput(source: File, outputFile: File): File {
-        outputFile.parentFile?.mkdirs()
-        val temp = File(outputFile.parentFile, "${outputFile.name}.${System.nanoTime()}.tmp")
+        val parent = outputFile.parentFile ?: File(".")
+        parent.mkdirs()
+        val temp = File.createTempFile("${outputFile.name}.", ".tmp", parent)
         try {
             source.inputStream().use { input ->
                 temp.outputStream().use { output -> input.copyTo(output) }

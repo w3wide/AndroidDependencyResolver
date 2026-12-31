@@ -40,11 +40,16 @@ class ArtifactCache(
     fun getCachedFile(
         repository: MavenRepository,
         relativePath: String,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        isDynamic: Boolean = false
     ): File? {
         if (forceRefresh) return null
         val file = fileFor(repository, relativePath)
-        return file.takeIf { it.isFile && it.length() > 0L }
+        if (!file.isFile || file.length() == 0L) return null
+        if (isDynamic && System.currentTimeMillis() - file.lastModified() > dynamicMetadataTtlMillis) {
+            return null
+        }
+        return file
     }
 
     fun isKnownMissing(
@@ -85,7 +90,7 @@ class ArtifactCache(
     private fun writeAtomically(target: File, writer: (File) -> Unit) {
         val parent = target.parentFile ?: throw IOException("No parent directory for $target")
         parent.mkdirs()
-        val temp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
+        val temp = File.createTempFile("${target.name}.", ".tmp", parent)
         try {
             writer(temp)
             moveReplacing(temp, target)
