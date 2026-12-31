@@ -49,6 +49,9 @@ class HttpFetcher(
                     cache?.markMissing(repository, relativePath)
                     FetchResult.NotFound(url, 404)
                 }
+                response.code == 401 || response.code == 403 -> {
+                    FetchResult.NotFound(url, response.code)
+                }
                 !response.isSuccessful -> {
                     throw ResolutionError.Network(url, response.code)
                 }
