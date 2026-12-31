@@ -28,4 +28,11 @@ class MavenVersionTest {
         assertEquals("1.5.0", VersionRangeSelector.selectBest("[1.0.0,2.0.0)", versions))
         assertEquals("1.5.0", VersionRangeSelector.selectBest("1.+", versions))
     }
+
+    @Test
+    fun `handles multi-interval range unions`() {
+        val versions = listOf("1.0.0", "1.5.0", "2.2.0", "3.1.0", "4.0.0")
+        assertEquals("3.1.0", VersionRangeSelector.selectBest("[1.0.0,2.0.0),[3.0.0,3.5.0]", versions))
+        assertEquals("1.5.0", VersionRangeSelector.selectBest("[1.0.0,2.0.0),[3.5.0,3.9.0]", versions))
+    }
 }

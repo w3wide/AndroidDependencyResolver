@@ -184,17 +184,27 @@ object VersionRangeSelector {
             (trimmed.endsWith("]") || trimmed.endsWith(")")) &&
             trimmed.length >= 3
         ) {
-            return selectFromInterval(trimmed, available)
+            return selectFromUnion(trimmed, available)
         }
         return trimmed.takeIf { it in available } ?: available.lastOrNull()
     }
 
-    private fun selectFromInterval(range: String, available: List<String>): String? {
-        val lowerInclusive = range.startsWith("[")
-        val upperInclusive = range.endsWith("]")
-        val inner = range.substring(1, range.length - 1).trim()
+    private fun selectFromUnion(range: String, available: List<String>): String? {
+        val intervals = INTERVAL_REGEX.findAll(range).map { it.value.trim() }.toList()
+        if (intervals.isEmpty()) return null
+        return available
+            .filter { candidate -> intervals.any { interval -> matchesInterval(interval, candidate) } }
+            .maxWithOrNull { a, b -> MavenVersion.compareAndroidFirst(a, b) }
+    }
+
+    private val INTERVAL_REGEX = Regex("""[\[(][^\]\)]*[\])]""")
+
+    private fun matchesInterval(interval: String, candidateStr: String): Boolean {
+        val lowerInclusive = interval.startsWith("[")
+        val upperInclusive = interval.endsWith("]")
+        val inner = interval.substring(1, interval.length - 1).trim()
         if (!inner.contains(',')) {
-            return if (inner in available) inner else null
+            return candidateStr == inner
         }
 
         val comma = inner.indexOf(',')
@@ -204,22 +214,20 @@ object VersionRangeSelector {
         val upper = upperRaw.takeIf { it.isNotEmpty() }?.let(::MavenVersion)
 
         if (lower != null && upper != null && lowerInclusive && upperInclusive && lowerRaw == upperRaw) {
-            return if (lowerRaw in available) lowerRaw else null
+            return candidateStr == lowerRaw
         }
 
-        return available.filter { candidateStr ->
-            val candidate = MavenVersion(candidateStr)
-            val meetsLower = lower == null || if (lowerInclusive) {
-                candidate.compareTo(lower) >= 0
-            } else {
-                candidate.compareTo(lower) > 0
-            }
-            val meetsUpper = upper == null || if (upperInclusive) {
-                candidate.compareTo(upper) <= 0
-            } else {
-                candidate.compareTo(upper) < 0 && !candidateStr.startsWith(upperRaw)
-            }
-            meetsLower && meetsUpper
-        }.maxWithOrNull { a, b -> MavenVersion.compareAndroidFirst(a, b) }
+        val candidate = MavenVersion(candidateStr)
+        val meetsLower = lower == null || if (lowerInclusive) {
+            candidate.compareTo(lower) >= 0
+        } else {
+            candidate.compareTo(lower) > 0
+        }
+        val meetsUpper = upper == null || if (upperInclusive) {
+            candidate.compareTo(upper) <= 0
+        } else {
+            candidate.compareTo(upper) < 0 && !candidateStr.startsWith(upperRaw)
+        }
+        return meetsLower && meetsUpper
     }
 }
