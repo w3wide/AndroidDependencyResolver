@@ -229,6 +229,7 @@ object ModuleMetadataParser {
         if (url.isBlank()) return false
         if (url.startsWith('/') || url.contains('\\')) return false
         if (url.contains("://") || Regex("^[a-zA-Z]+:").containsMatchIn(url)) return false
+        if (url.split('/').any { it == ".." }) return false
         return true
     }
 }

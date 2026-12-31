@@ -105,4 +105,23 @@ class ModuleMetadataAndVariantTest {
             ModuleMetadataParser.parse(badJson)
         }
     }
+
+    @Test
+    fun `rejects relative path traversal file urls`() {
+        val traversalJson = """
+            {
+              "formatVersion": "1.1",
+              "variants": [
+                {
+                  "name": "runtime",
+                  "files": [{ "name": "evil.jar", "url": "../../../../evil.jar" }]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        assertFailsWith<IllegalArgumentException> {
+            ModuleMetadataParser.parse(traversalJson)
+        }
+    }
 }
