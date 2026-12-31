@@ -27,9 +27,17 @@ class VariantSelector(
         return category == "platform" || category == "enforced-platform"
     }
 
+    private val rejectedNameTokens = setOf("sources", "javadoc", "test", "tests", "testfixtures")
+    private val nameTokenSplitRegex = Regex("""[-_.]|(?<=[a-z0-9])(?=[A-Z])""")
+
+    private fun isRejectedVariantName(name: String): Boolean {
+        val tokens = nameTokenSplitRegex.split(name).map { it.lowercase() }
+        return tokens.any { it in rejectedNameTokens }
+    }
+
     private fun scoreVariant(variant: ModuleVariant, attrs: Map<String, Any>): Int? {
         val nameLower = variant.name.lowercase()
-        if (nameLower.contains("sources") || nameLower.contains("javadoc") || nameLower.contains("test")) {
+        if (isRejectedVariantName(variant.name)) {
             return null
         }
 
@@ -84,9 +92,9 @@ class VariantSelector(
         }
 
         score += when {
-            preferRuntime && usage == "java-runtime" -> 60
+            preferRuntime && usage == "java-runtime" -> 80
             preferRuntime && usage == "java-api" -> 20
-            !preferRuntime && usage == "java-api" -> 60
+            !preferRuntime && usage == "java-api" -> 80
             !preferRuntime && usage == "java-runtime" -> 20
             else -> 10
         }
@@ -115,10 +123,10 @@ class VariantSelector(
         }
 
         score += when {
-            nameLower.contains("android") -> 50
-            variant.files.any { it.name.endsWith(".aar", ignoreCase = true) } -> 25
+            nameLower.contains("android") -> 30
+            variant.files.any { it.name.endsWith(".aar", ignoreCase = true) } -> 20
             nameLower.contains("jvm") || nameLower.contains("jre") -> 0
-            else -> 20
+            else -> 10
         }
 
         return score
