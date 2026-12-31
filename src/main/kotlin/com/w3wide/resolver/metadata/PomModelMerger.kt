@@ -140,9 +140,7 @@ object PomModelMerger {
     ): Map<String, PomDependency> {
         val merged = linkedMapOf<String, PomDependency>()
         merged.putAll(parentMgmt)
-        for ((key, value) in importedBomMgmt) {
-            merged.putIfAbsent(key, value)
-        }
+        merged.putAll(importedBomMgmt)
         for (dep in currentMgmt) {
             val g = substituteProperties(dep.groupId, properties) ?: continue
             val a = substituteProperties(dep.artifactId, properties) ?: continue
