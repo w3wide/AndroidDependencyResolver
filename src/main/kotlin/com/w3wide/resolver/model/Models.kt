@@ -1,0 +1,152 @@
+package com.w3wide.resolver.model
+
+import com.w3wide.resolver.repo.MavenRepository
+import java.io.File
+
+data class ModuleKey(
+    val groupId: String,
+    val artifactId: String
+) {
+    override fun toString(): String = "$groupId:$artifactId"
+}
+
+data class Coordinate(
+    val groupId: String,
+    val artifactId: String,
+    val version: String,
+    val classifier: String? = null,
+    val extension: String? = null
+) {
+    val moduleKey: ModuleKey
+        get() = ModuleKey(groupId, artifactId)
+
+    val groupPath: String
+        get() = groupId.replace('.', '/')
+
+    val isSnapshot: Boolean
+        get() = version.endsWith("-SNAPSHOT", ignoreCase = true)
+
+    fun metadataPath(ext: String, resolvedVersion: String = version): String =
+        "$groupPath/$artifactId/$resolvedVersion/$artifactId-$resolvedVersion.$ext"
+
+    fun artifactPath(
+        ext: String = extension ?: "jar",
+        cls: String? = classifier,
+        resolvedVersion: String = version
+    ): String {
+        val suffix = if (cls.isNullOrBlank()) "" else "-$cls"
+        return "$groupPath/$artifactId/$resolvedVersion/$artifactId-$resolvedVersion$suffix.$ext"
+    }
+
+    fun mavenMetadataPath(): String = "$groupPath/$artifactId/maven-metadata.xml"
+
+    fun snapshotMetadataPath(): String = "$groupPath/$artifactId/$version/maven-metadata.xml"
+
+    override fun toString(): String {
+        val base = "$groupId:$artifactId:$version"
+        val withClassifier = if (classifier.isNullOrBlank()) base else "$base:$classifier"
+        return if (extension.isNullOrBlank()) withClassifier else "$withClassifier@$extension"
+    }
+
+    companion object {
+        private val DECLARATION_REGEX = Regex(
+            """^\s*(?:[a-zA-Z][a-zA-Z0-9_]*\s*\(?\s*)?["']([^"']+)["']\s*\)?\s*$"""
+        )
+
+        fun parse(raw: String): Coordinate {
+            val trimmed = raw.trim()
+            val extracted = DECLARATION_REGEX.matchEntire(trimmed)?.groupValues?.get(1) ?: trimmed
+
+            val extSplit = extracted.split('@', limit = 2)
+            val main = extSplit[0].trim()
+            val ext = extSplit.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+            val parts = main.split(':').map { it.trim() }
+            if (parts.size < 3 || parts.size > 4 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
+                throw ResolutionError.InvalidCoordinate(raw)
+            }
+            val classifier = parts.getOrNull(3)?.takeIf { it.isNotEmpty() }
+            return Coordinate(
+                groupId = parts[0],
+                artifactId = parts[1],
+                version = parts[2],
+                classifier = classifier,
+                extension = ext
+            )
+        }
+    }
+}
+
+data class Exclusion(
+    val groupId: String = "*",
+    val artifactId: String = "*"
+) {
+    fun matches(group: String, artifact: String): Boolean {
+        val groupMatch = groupId == "*" || groupId == group
+        val artifactMatch = artifactId == "*" || artifactId == artifact
+        return groupMatch && artifactMatch
+    }
+}
+
+enum class MetadataSource {
+    GRADLE_MODULE,
+    MAVEN_POM
+}
+
+data class ResolvedArtifact(
+    val coordinate: Coordinate,
+    val extension: String,
+    val repository: MavenRepository,
+    val metadataSource: MetadataSource,
+    val downloadUrl: String,
+    val classifier: String? = null,
+    val file: File? = null,
+    val sha256: String? = null,
+    val isRoot: Boolean = false
+) {
+    val fileName: String
+        get() = downloadUrl.substringAfterLast('/')
+
+    val isBinary: Boolean
+        get() = extension == "jar" || extension == "aar"
+}
+
+data class ResolutionWarning(
+    val coordinate: Coordinate?,
+    val message: String,
+    val cause: Throwable? = null
+)
+
+data class ResolutionResult(
+    val root: Coordinate,
+    val artifacts: List<ResolvedArtifact>,
+    val warnings: List<ResolutionWarning> = emptyList(),
+    val elapsedMillis: Long = 0L
+) {
+    val files: List<File>
+        get() = artifacts.mapNotNull { it.file }
+
+    val binaryArtifacts: List<ResolvedArtifact>
+        get() = artifacts.filter { it.isBinary }
+}
+
+sealed class ResolutionEvent {
+    data class Resolving(val coordinate: Coordinate) : ResolutionEvent()
+    data class MetadataFound(
+        val coordinate: Coordinate,
+        val repository: MavenRepository,
+        val source: MetadataSource
+    ) : ResolutionEvent()
+    data class VariantSelected(
+        val coordinate: Coordinate,
+        val variantName: String,
+        val targetCoordinate: Coordinate
+    ) : ResolutionEvent()
+    data class DownloadStarted(val artifact: ResolvedArtifact) : ResolutionEvent()
+    data class DownloadCompleted(val artifact: ResolvedArtifact, val file: File, val fromCache: Boolean) : ResolutionEvent()
+    data class Warning(val warning: ResolutionWarning) : ResolutionEvent()
+}
+
+fun interface ResolutionListener {
+    fun onEvent(event: ResolutionEvent)
+}

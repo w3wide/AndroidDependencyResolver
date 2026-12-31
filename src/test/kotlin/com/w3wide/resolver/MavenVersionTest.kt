@@ -1,0 +1,31 @@
+package com.w3wide.resolver
+
+import com.w3wide.resolver.resolve.MavenVersion
+import com.w3wide.resolver.resolve.VersionRangeSelector
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class MavenVersionTest {
+    @Test
+    fun `compares numeric segments and qualifiers correctly`() {
+        assertTrue(MavenVersion("1.10.0") > MavenVersion("1.9.0"))
+        assertTrue(MavenVersion("1.0.0") > MavenVersion("1.0.0-alpha1"))
+        assertTrue(MavenVersion("1.0.0-rc1") > MavenVersion("1.0.0-beta2"))
+        assertTrue(MavenVersion("1.0.0-sp1") > MavenVersion("1.0.0"))
+        assertEquals(0, MavenVersion("1.1.1").compareTo(MavenVersion("1-1-1")))
+    }
+
+    @Test
+    fun `prefers android suffix over jre for identical base version`() {
+        assertTrue(MavenVersion.compareAndroidFirst("33.3.1-android", "33.3.1-jre") > 0)
+        assertTrue(MavenVersion.compareAndroidFirst("33.4.0-jre", "33.3.1-android") > 0)
+    }
+
+    @Test
+    fun `handles exclusive upper bound ranges`() {
+        val versions = listOf("1.0.0", "1.5.0", "2.0.0-alpha1", "2.0.0")
+        assertEquals("1.5.0", VersionRangeSelector.selectBest("[1.0.0,2.0.0)", versions))
+        assertEquals("1.5.0", VersionRangeSelector.selectBest("1.+", versions))
+    }
+}

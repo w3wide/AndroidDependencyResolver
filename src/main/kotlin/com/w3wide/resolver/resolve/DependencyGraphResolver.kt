@@ -1,0 +1,531 @@
+package com.w3wide.resolver.resolve
+
+import com.w3wide.resolver.http.FetchResult
+import com.w3wide.resolver.http.HttpFetcher
+import com.w3wide.resolver.metadata.EffectivePom
+import com.w3wide.resolver.metadata.MavenMetadataParser
+import com.w3wide.resolver.metadata.ModuleMetadataParser
+import com.w3wide.resolver.metadata.NormalizedDependency
+import com.w3wide.resolver.metadata.PomDependency
+import com.w3wide.resolver.metadata.PomModel
+import com.w3wide.resolver.metadata.PomModelMerger
+import com.w3wide.resolver.metadata.PomParser
+import com.w3wide.resolver.metadata.VariantSelector
+import com.w3wide.resolver.model.Coordinate
+import com.w3wide.resolver.model.Exclusion
+import com.w3wide.resolver.model.MetadataSource
+import com.w3wide.resolver.model.ModuleKey
+import com.w3wide.resolver.model.ResolutionError
+import com.w3wide.resolver.model.ResolutionEvent
+import com.w3wide.resolver.model.ResolutionListener
+import com.w3wide.resolver.model.ResolutionResult
+import com.w3wide.resolver.model.ResolutionWarning
+import com.w3wide.resolver.model.ResolvedArtifact
+import com.w3wide.resolver.repo.MavenRepository
+import com.w3wide.resolver.repo.SmartRepoRouter
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+private val SKIPPED_SCOPES = setOf("test", "provided", "import")
+
+internal class DependencyGraphResolver(
+    private val router: SmartRepoRouter,
+    private val fetcher: HttpFetcher,
+    private val variantSelector: VariantSelector,
+    private val globalExclusions: List<Exclusion>,
+    private val skipTransitive: Boolean,
+    private val maxConcurrency: Int,
+    private val listener: ResolutionListener?
+) {
+    private val warnings = CopyOnWriteArrayList<ResolutionWarning>()
+    private val resolvedNodes = ConcurrentHashMap<ModuleKey, ResolvedNode>()
+    private val pomCache = ConcurrentHashMap<String, PomModel>()
+    private val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
+
+    private data class ResolvedNode(
+        val artifact: ResolvedArtifact,
+        val dependencies: List<NormalizedDependency>,
+        val version: String
+    )
+
+    private data class MetadataLookup(
+        val repository: MavenRepository,
+        val source: MetadataSource,
+        val rawContent: String,
+        val url: String
+    )
+
+    suspend fun resolve(
+        rootInput: Coordinate,
+        downloadToDir: File? = null
+    ): ResolutionResult {
+        val startMs = System.currentTimeMillis()
+        val rootCoord = resolveDynamicVersion(rootInput)
+        val queue = ArrayDeque<Pair<Coordinate, Set<Exclusion>>>()
+        val queuedVersions = mutableMapOf<ModuleKey, String>()
+        val rootExclusions = globalExclusions.toSet()
+
+        queue.add(rootCoord to rootExclusions)
+        queuedVersions[rootCoord.moduleKey] = rootCoord.version
+
+        var isRootStep = true
+        while (queue.isNotEmpty()) {
+            val batch = mutableListOf<Pair<Coordinate, Set<Exclusion>>>()
+            while (queue.isNotEmpty()) {
+                batch.add(queue.removeFirst())
+            }
+
+            val stepIsRoot = isRootStep
+            isRootStep = false
+
+            val levelResults = coroutineScope {
+                batch.map { (coord, exclusions) ->
+                    async {
+                        semaphore.withPermit {
+                            processCoordinate(coord, exclusions, isRoot = stepIsRoot)
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            for ((node, exclusions) in levelResults) {
+                if (node == null || skipTransitive) continue
+                for (dep in node.dependencies) {
+                    if (dep.optional || dep.scope in SKIPPED_SCOPES) continue
+                    val depCoord = dep.coordinate
+                    if (exclusions.any { it.matches(depCoord.groupId, depCoord.artifactId) }) continue
+
+                    val resolvedDepCoord = try {
+                        resolveDynamicVersion(depCoord)
+                    } catch (e: ResolutionError) {
+                        warn(depCoord, "Skipping dependency '${depCoord}': ${e.message}", e)
+                        continue
+                    }
+
+                    val existingVersion = queuedVersions[resolvedDepCoord.moduleKey]
+                    if (existingVersion != null) {
+                        if (MavenVersion.compareAndroidFirst(resolvedDepCoord.version, existingVersion) > 0) {
+                            queuedVersions[resolvedDepCoord.moduleKey] = resolvedDepCoord.version
+                            val mergedExclusions = exclusions + dep.exclusions
+                            queue.add(resolvedDepCoord to mergedExclusions)
+                        }
+                        continue
+                    }
+
+                    queuedVersions[resolvedDepCoord.moduleKey] = resolvedDepCoord.version
+                    val mergedExclusions = exclusions + dep.exclusions
+                    queue.add(resolvedDepCoord to mergedExclusions)
+                }
+            }
+        }
+
+        val finalArtifacts = resolvedNodes.values.map { it.artifact }
+            .sortedWith(compareByDescending<ResolvedArtifact> { it.isRoot }.thenBy { it.coordinate.toString() })
+
+        val outputArtifacts = if (downloadToDir != null) {
+            downloadAll(finalArtifacts, downloadToDir)
+        } else {
+            finalArtifacts
+        }
+
+        return ResolutionResult(
+            root = rootCoord,
+            artifacts = outputArtifacts,
+            warnings = warnings.toList(),
+            elapsedMillis = System.currentTimeMillis() - startMs
+        )
+    }
+
+    private suspend fun processCoordinate(
+        coord: Coordinate,
+        exclusions: Set<Exclusion>,
+        isRoot: Boolean,
+        redirectDepth: Int = 0
+    ): Pair<ResolvedNode?, Set<Exclusion>> {
+        if (redirectDepth > 5) {
+            warn(coord, "Too many redirects/relocations while resolving $coord")
+            return null to exclusions
+        }
+
+        val existing = resolvedNodes[coord.moduleKey]
+        if (existing != null && MavenVersion.compareAndroidFirst(coord.version, existing.version) <= 0) {
+            return existing to exclusions
+        }
+
+        listener?.onEvent(ResolutionEvent.Resolving(coord))
+
+        val lookup = try {
+            fetchMetadata(coord)
+        } catch (e: ResolutionError) {
+            if (isRoot) throw e
+            warn(coord, e.message ?: "Failed to fetch metadata for $coord", e)
+            return null to exclusions
+        }
+
+        listener?.onEvent(ResolutionEvent.MetadataFound(coord, lookup.repository, lookup.source))
+
+        val node = when (lookup.source) {
+            MetadataSource.GRADLE_MODULE -> handleModuleMetadata(coord, lookup, isRoot, exclusions, redirectDepth)
+            MetadataSource.MAVEN_POM -> handlePomMetadata(coord, lookup, isRoot, exclusions, redirectDepth)
+        } ?: return null to exclusions
+
+        resolvedNodes.compute(node.artifact.coordinate.moduleKey) { _, prev ->
+            if (prev == null || MavenVersion.compareAndroidFirst(node.version, prev.version) > 0) node else prev
+        }
+        if (coord.moduleKey != node.artifact.coordinate.moduleKey) {
+            resolvedNodes.remove(coord.moduleKey)
+        }
+        return node to exclusions
+    }
+
+    private suspend fun fetchMetadata(coord: Coordinate): MetadataLookup {
+        val attempts = linkedMapOf<String, Int>()
+        val repos = router.rank(coord)
+        for (repo in repos) {
+            val modulePath = coord.metadataPath("module")
+            val moduleRes = fetcher.fetchText(repo, modulePath, isDynamic = coord.isSnapshot)
+            if (moduleRes is FetchResult.Found) {
+                return MetadataLookup(repo, MetadataSource.GRADLE_MODULE, moduleRes.value, moduleRes.url)
+            }
+            if (moduleRes is FetchResult.NotFound) {
+                attempts["${repo.name}:module"] = moduleRes.statusCode
+            }
+
+            val pomPath = coord.metadataPath("pom")
+            val pomRes = fetcher.fetchText(repo, pomPath, isDynamic = coord.isSnapshot)
+            if (pomRes is FetchResult.Found) {
+                return MetadataLookup(repo, MetadataSource.MAVEN_POM, pomRes.value, pomRes.url)
+            }
+            if (pomRes is FetchResult.NotFound) {
+                attempts["${repo.name}:pom"] = pomRes.statusCode
+            }
+        }
+        throw ResolutionError.NotFound(coord, attempts)
+    }
+
+    private suspend fun handleModuleMetadata(
+        coord: Coordinate,
+        lookup: MetadataLookup,
+        isRoot: Boolean,
+        exclusions: Set<Exclusion>,
+        redirectDepth: Int
+    ): ResolvedNode? {
+        val metadata = try {
+            ModuleMetadataParser.parse(lookup.rawContent)
+        } catch (e: Exception) {
+            val err = ResolutionError.MetadataParse(coord, MetadataSource.GRADLE_MODULE, lookup.url, e)
+            if (isRoot) throw err
+            warn(coord, err.message ?: "Module parse failed", err)
+            return null
+        }
+
+        val variant = variantSelector.selectBestVariant(metadata)
+        if (variant == null) {
+            val pomRes = fetcher.fetchText(lookup.repository, coord.metadataPath("pom"), isDynamic = coord.isSnapshot)
+            if (pomRes is FetchResult.Found) {
+                return handlePomMetadata(
+                    coord,
+                    MetadataLookup(lookup.repository, MetadataSource.MAVEN_POM, pomRes.value, pomRes.url),
+                    isRoot,
+                    exclusions,
+                    redirectDepth
+                )
+            }
+            warn(coord, "No Android-compatible runtime variant found in .module for $coord")
+            return null
+        }
+
+        variant.availableAt?.let { redirect ->
+            val targetCoord = Coordinate(
+                groupId = redirect.group,
+                artifactId = redirect.module,
+                version = redirect.version
+            )
+            listener?.onEvent(ResolutionEvent.VariantSelected(coord, variant.name, targetCoord))
+            return processCoordinate(targetCoord, exclusions, isRoot, redirectDepth + 1).first
+        }
+
+        val file = variant.files.firstOrNull { f ->
+            f.name.endsWith(".aar", ignoreCase = true) || f.name.endsWith(".jar", ignoreCase = true)
+        }
+        val ext = file?.name?.substringAfterLast('.', "jar")?.lowercase() ?: "pom"
+        val relativeDownloadPath = if (file != null) {
+            "${coord.groupPath}/${coord.artifactId}/${coord.version}/${file.url}"
+        } else {
+            coord.artifactPath(ext = ext)
+        }
+
+        val deps = variant.dependencies.mapNotNull { dep ->
+            val version = dep.version?.preferredVersion()
+                ?: variant.dependencyConstraints
+                    .firstOrNull { it.group == dep.group && it.module == dep.module }
+                    ?.version?.preferredVersion()
+                ?: return@mapNotNull null
+
+            val selector = dep.artifactSelector
+            NormalizedDependency(
+                coordinate = Coordinate(
+                    groupId = dep.group,
+                    artifactId = dep.module,
+                    version = version,
+                    classifier = selector?.classifier,
+                    extension = selector?.extension?.let { PomModelMerger.normalizePackagingToExtension(it) }
+                ),
+                scope = "runtime",
+                optional = false,
+                exclusions = dep.excludes.map { Exclusion(it.group, it.module) }
+            )
+        }
+
+        val artifact = ResolvedArtifact(
+            coordinate = coord,
+            extension = ext,
+            repository = lookup.repository,
+            metadataSource = MetadataSource.GRADLE_MODULE,
+            downloadUrl = lookup.repository.urlFor(relativeDownloadPath),
+            classifier = coord.classifier,
+            isRoot = isRoot
+        )
+        listener?.onEvent(ResolutionEvent.VariantSelected(coord, variant.name, coord))
+        return ResolvedNode(artifact, deps, coord.version)
+    }
+
+    private suspend fun handlePomMetadata(
+        coord: Coordinate,
+        lookup: MetadataLookup,
+        isRoot: Boolean,
+        exclusions: Set<Exclusion>,
+        redirectDepth: Int
+    ): ResolvedNode? {
+        val effective = try {
+            buildEffectivePom(coord, lookup.repository, lookup.rawContent, lookup.url, mutableSetOf())
+        } catch (e: ResolutionError) {
+            if (isRoot) throw e
+            warn(coord, e.message ?: "POM resolution failed for $coord", e)
+            return null
+        }
+
+        effective.relocation?.let { relocated ->
+            if (relocated != coord) {
+                return processCoordinate(relocated, exclusions, isRoot, redirectDepth + 1).first
+            }
+        }
+
+        val ext = coord.extension ?: effective.extension
+        val relativeDownloadPath = coord.artifactPath(ext = ext, cls = coord.classifier)
+        val artifact = ResolvedArtifact(
+            coordinate = coord,
+            extension = ext,
+            repository = lookup.repository,
+            metadataSource = MetadataSource.MAVEN_POM,
+            downloadUrl = lookup.repository.urlFor(relativeDownloadPath),
+            classifier = coord.classifier,
+            isRoot = isRoot
+        )
+        return ResolvedNode(artifact, effective.dependencies, coord.version)
+    }
+
+    private suspend fun buildEffectivePom(
+        coord: Coordinate,
+        preferredRepo: MavenRepository,
+        rawXml: String,
+        sourceUrl: String,
+        visitedChain: MutableSet<String>,
+        childProperties: Map<String, String> = emptyMap()
+    ): EffectivePom {
+        val chainKey = "${coord.groupId}:${coord.artifactId}:${coord.version}"
+        if (!visitedChain.add(chainKey)) {
+            throw ResolutionError.MetadataParse(
+                coord,
+                MetadataSource.MAVEN_POM,
+                sourceUrl,
+                IllegalStateException("Cyclic parent/BOM reference detected at $chainKey")
+            )
+        }
+
+        val pom = pomCache.getOrPut(chainKey) {
+            try {
+                PomParser.parse(rawXml)
+            } catch (e: Exception) {
+                throw ResolutionError.MetadataParse(coord, MetadataSource.MAVEN_POM, sourceUrl, e)
+            }
+        }
+
+        var parentProperties = emptyMap<String, String>()
+        var parentMgmt = emptyMap<String, PomDependency>()
+        var parentDeps = emptyList<NormalizedDependency>()
+
+        val parent = pom.parent
+        if (parent?.groupId != null && parent.artifactId != null && parent.version != null) {
+            val parentCoord = Coordinate(parent.groupId, parent.artifactId, parent.version)
+            if (parentCoord.toString() != coord.toString()) {
+                val parentXml = fetchPomXml(parentCoord, preferredRepo)
+                if (parentXml != null) {
+                    val mergedChildProps = linkedMapOf<String, String>()
+                    mergedChildProps.putAll(pom.properties)
+                    mergedChildProps.putAll(childProperties)
+                    val parentEffective = buildEffectivePom(
+                        coord = parentCoord,
+                        preferredRepo = parentXml.first,
+                        rawXml = parentXml.second,
+                        sourceUrl = parentXml.third,
+                        visitedChain = visitedChain,
+                        childProperties = mergedChildProps
+                    )
+                    parentProperties = parentEffective.properties
+                    parentMgmt = parentEffective.dependencyManagement
+                    parentDeps = parentEffective.dependencies
+                }
+            }
+        }
+
+        val baseProps = PomModelMerger.buildProperties(coord, pom, parentProperties, emptyList())
+        val activeProfiles = PomModelMerger.resolveActiveProfiles(pom.profiles, baseProps)
+        val properties = PomModelMerger.buildProperties(coord, pom, parentProperties, activeProfiles)
+
+        val currentMgmtRaw = pom.dependencyManagement + activeProfiles.flatMap { it.dependencyManagement }
+        val importedBomMgmt = linkedMapOf<String, PomDependency>()
+        for (entry in currentMgmtRaw) {
+            val scope = PomModelMerger.substituteProperties(entry.scope, properties)
+            val type = PomModelMerger.substituteProperties(entry.type, properties)
+            if (!scope.equals("import", ignoreCase = true) || !type.equals("pom", ignoreCase = true)) {
+                continue
+            }
+            val bg = PomModelMerger.substituteProperties(entry.groupId, properties) ?: continue
+            val ba = PomModelMerger.substituteProperties(entry.artifactId, properties) ?: continue
+            val bv = PomModelMerger.substituteProperties(entry.version, properties) ?: continue
+            val bomCoord = Coordinate(bg, ba, bv)
+            val bomXml = fetchPomXml(bomCoord, preferredRepo) ?: continue
+            val bomEffective = runCatching {
+                buildEffectivePom(
+                    coord = bomCoord,
+                    preferredRepo = bomXml.first,
+                    rawXml = bomXml.second,
+                    sourceUrl = bomXml.third,
+                    visitedChain = visitedChain.toMutableSet(),
+                    childProperties = emptyMap()
+                )
+            }.getOrNull() ?: continue
+            for ((k, v) in bomEffective.dependencyManagement) {
+                importedBomMgmt.putIfAbsent(k, v)
+            }
+        }
+
+        val effectiveMgmt = PomModelMerger.mergeDependencyManagement(
+            parentMgmt = parentMgmt,
+            importedBomMgmt = importedBomMgmt,
+            currentMgmt = currentMgmtRaw,
+            properties = properties
+        )
+
+        val rawDeps = pom.dependencies + activeProfiles.flatMap { it.dependencies }
+        val normalizedDeps = PomModelMerger.normalizeDependencies(coord, rawDeps, effectiveMgmt, properties)
+            .toMutableList()
+        val existingKeys = normalizedDeps.map { it.coordinate.moduleKey }.toSet()
+        for (pd in parentDeps) {
+            if (pd.coordinate.moduleKey !in existingKeys) {
+                normalizedDeps.add(pd)
+            }
+        }
+
+        val packaging = PomModelMerger.substituteProperties(pom.packaging, properties) ?: "jar"
+        val relocation = pom.relocation?.let { rel ->
+            val rg = PomModelMerger.substituteProperties(rel.groupId, properties) ?: coord.groupId
+            val ra = PomModelMerger.substituteProperties(rel.artifactId, properties) ?: coord.artifactId
+            val rv = PomModelMerger.substituteProperties(rel.version, properties) ?: coord.version
+            Coordinate(rg, ra, rv)
+        }
+
+        visitedChain.remove(chainKey)
+        return EffectivePom(
+            coordinate = coord,
+            packaging = packaging,
+            extension = PomModelMerger.normalizePackagingToExtension(packaging),
+            properties = properties,
+            dependencyManagement = effectiveMgmt,
+            dependencies = normalizedDeps,
+            relocation = relocation,
+            hasGradleMetadataMarker = pom.hasGradleMetadataMarker
+        )
+    }
+
+    private suspend fun fetchPomXml(
+        coord: Coordinate,
+        preferredRepo: MavenRepository
+    ): Triple<MavenRepository, String, String>? {
+        val ordered = (listOf(preferredRepo) + router.rank(coord)).distinctBy { it.normalizedUrl }
+        val path = coord.metadataPath("pom")
+        for (repo in ordered) {
+            val res = fetcher.fetchText(repo, path, isDynamic = coord.isSnapshot)
+            if (res is FetchResult.Found) {
+                return Triple(repo, res.value, res.url)
+            }
+        }
+        return null
+    }
+
+    private suspend fun resolveDynamicVersion(coord: Coordinate): Coordinate {
+        if (!VersionRangeSelector.isDynamic(coord.version)) return coord
+        val repos = router.rank(coord)
+        val attempts = linkedMapOf<String, Int>()
+        for (repo in repos) {
+            val res = fetcher.fetchText(repo, coord.mavenMetadataPath(), isDynamic = true)
+            if (res is FetchResult.Found) {
+                val metadata = MavenMetadataParser.parse(res.value)
+                val candidates = buildList {
+                    addAll(metadata.versions)
+                    metadata.release?.let { if (it !in this) add(it) }
+                    metadata.latest?.let { if (it !in this) add(it) }
+                }
+                val selected = VersionRangeSelector.selectBest(coord.version, candidates)
+                if (selected != null) {
+                    return coord.copy(version = selected)
+                }
+            } else if (res is FetchResult.NotFound) {
+                attempts[repo.name] = res.statusCode
+            }
+        }
+        throw ResolutionError.NotFound(coord, attempts)
+    }
+
+    private suspend fun downloadAll(
+        artifacts: List<ResolvedArtifact>,
+        outputDir: File
+    ): List<ResolvedArtifact> = coroutineScope {
+        artifacts.map { artifact ->
+            async {
+                if (!artifact.isBinary) return@async artifact
+                semaphore.withPermit {
+                    listener?.onEvent(ResolutionEvent.DownloadStarted(artifact))
+                    val relativePath = artifact.downloadUrl.removePrefix(artifact.repository.normalizedUrl).trimStart('/')
+                    val outFile = File(outputDir, "${artifact.coordinate.groupId}-${artifact.fileName}")
+                    val res = fetcher.downloadFile(artifact.repository, relativePath, outFile)
+                    when (res) {
+                        is FetchResult.Found -> {
+                            val (file, sha256) = res.value
+                            val updated = artifact.copy(file = file, sha256 = sha256)
+                            listener?.onEvent(ResolutionEvent.DownloadCompleted(updated, file, res.fromCache))
+                            updated
+                        }
+                        is FetchResult.NotFound -> {
+                            warn(artifact.coordinate, "Binary artifact not found (HTTP ${res.statusCode}): ${artifact.downloadUrl}")
+                            artifact
+                        }
+                    }
+                }
+            }
+        }.awaitAll()
+    }
+
+    private fun warn(coord: Coordinate?, message: String, cause: Throwable? = null) {
+        val warning = ResolutionWarning(coord, message, cause)
+        warnings.add(warning)
+        listener?.onEvent(ResolutionEvent.Warning(warning))
+    }
+}
