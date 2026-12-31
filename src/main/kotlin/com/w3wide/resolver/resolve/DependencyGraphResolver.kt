@@ -47,6 +47,7 @@ internal class DependencyGraphResolver(
 ) {
     private val warnings = CopyOnWriteArrayList<ResolutionWarning>()
     private val resolvedNodes = ConcurrentHashMap<ArtifactKey, ResolvedNode>()
+    private val nodeEdges = ConcurrentHashMap<ArtifactKey, Set<ArtifactKey>>()
     private val moduleConstraints = ConcurrentHashMap<ModuleKey, String>()
     private val pomCache = ConcurrentHashMap<String, PomModel>()
     private val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
@@ -78,6 +79,7 @@ internal class DependencyGraphResolver(
         queuedVersions[rootCoord.artifactKey] = rootCoord.version
 
         var isRootStep = true
+        var effectiveRootKey = rootCoord.artifactKey
         while (queue.isNotEmpty()) {
             val batch = mutableListOf<Pair<Coordinate, Set<Exclusion>>>()
             while (queue.isNotEmpty()) {
@@ -97,8 +99,16 @@ internal class DependencyGraphResolver(
                 }.awaitAll()
             }
 
+            if (stepIsRoot) {
+                levelResults.firstOrNull()?.first?.let { rootNode ->
+                    effectiveRootKey = rootNode.artifact.coordinate.artifactKey
+                }
+            }
+
             for ((node, exclusions) in levelResults) {
                 if (node == null || skipTransitive) continue
+                val ownerKey = node.artifact.coordinate.artifactKey
+                val edges = linkedSetOf<ArtifactKey>()
                 for (dep in node.dependencies) {
                     if (dep.optional || dep.scope in SKIPPED_SCOPES) continue
                     val depCoord = dep.coordinate
@@ -110,6 +120,8 @@ internal class DependencyGraphResolver(
                         warn(depCoord, "Skipping dependency '${depCoord}': ${e.message}", e)
                         continue
                     }
+
+                    edges.add(resolvedDepCoord.artifactKey)
 
                     val existingVersion = queuedVersions[resolvedDepCoord.artifactKey]
                     if (existingVersion != null) {
@@ -125,10 +137,32 @@ internal class DependencyGraphResolver(
                     val mergedExclusions = exclusions + dep.exclusions
                     queue.add(resolvedDepCoord to mergedExclusions)
                 }
+                nodeEdges[ownerKey] = edges
             }
         }
 
-        val finalArtifacts = resolvedNodes.values.map { it.artifact }
+        val reachable = mutableSetOf<ArtifactKey>()
+        val visitedWalk = mutableSetOf<ArtifactKey>()
+        val walk = ArrayDeque<ArtifactKey>()
+        if (resolvedNodes.containsKey(effectiveRootKey)) {
+            reachable.add(effectiveRootKey)
+            visitedWalk.add(effectiveRootKey)
+            walk.add(effectiveRootKey)
+        }
+        while (walk.isNotEmpty()) {
+            val current = walk.removeFirst()
+            for (child in nodeEdges[current].orEmpty()) {
+                if (!visitedWalk.add(child)) continue
+                if (resolvedNodes.containsKey(child)) {
+                    reachable.add(child)
+                    walk.add(child)
+                } else if (nodeEdges.containsKey(child)) {
+                    walk.add(child)
+                }
+            }
+        }
+
+        val finalArtifacts = (if (reachable.isNotEmpty()) reachable.mapNotNull { resolvedNodes[it]?.artifact } else resolvedNodes.values.map { it.artifact })
             .sortedWith(compareByDescending<ResolvedArtifact> { it.isRoot }.thenBy { it.coordinate.toString() })
 
         val outputArtifacts = if (downloadToDir != null) {
@@ -149,7 +183,8 @@ internal class DependencyGraphResolver(
         coord: Coordinate,
         exclusions: Set<Exclusion>,
         isRoot: Boolean,
-        redirectDepth: Int = 0
+        redirectDepth: Int = 0,
+        preferredRepo: MavenRepository? = null
     ): Pair<ResolvedNode?, Set<Exclusion>> {
         if (redirectDepth > 5) {
             warn(coord, "Too many redirects/relocations while resolving $coord")
@@ -164,7 +199,7 @@ internal class DependencyGraphResolver(
         listener?.onEvent(ResolutionEvent.Resolving(coord))
 
         val lookup = try {
-            fetchMetadata(coord)
+            fetchMetadata(coord, preferredRepo)
         } catch (e: ResolutionError) {
             if (isRoot) throw e
             warn(coord, e.message ?: "Failed to fetch metadata for $coord", e)
@@ -198,9 +233,17 @@ internal class DependencyGraphResolver(
         return coord.version
     }
 
-    private suspend fun fetchMetadata(coord: Coordinate): MetadataLookup {
+    private suspend fun fetchMetadata(
+        coord: Coordinate,
+        preferredRepo: MavenRepository? = null
+    ): MetadataLookup {
         val attempts = linkedMapOf<String, Int>()
-        val repos = router.rank(coord)
+        val ranked = router.rank(coord)
+        val repos = if (preferredRepo != null) {
+            (listOf(preferredRepo) + ranked).distinctBy { it.normalizedUrl }
+        } else {
+            ranked
+        }
         for (repo in repos) {
             val fileVersion = resolveSnapshotFileVersion(repo, coord)
             val modulePath = coord.metadataPath("module", resolvedVersion = fileVersion)
@@ -260,10 +303,22 @@ internal class DependencyGraphResolver(
             val targetCoord = Coordinate(
                 groupId = redirect.group,
                 artifactId = redirect.module,
-                version = redirect.version
+                version = redirect.version,
+                classifier = coord.classifier,
+                extension = coord.extension
             )
             listener?.onEvent(ResolutionEvent.VariantSelected(coord, variant.name, targetCoord))
-            return processCoordinate(targetCoord, exclusions, isRoot, redirectDepth + 1).first
+            val targetNode = processCoordinate(
+                targetCoord,
+                exclusions,
+                isRoot,
+                redirectDepth + 1,
+                preferredRepo = lookup.repository
+            ).first
+            if (targetNode != null && coord.artifactKey != targetNode.artifact.coordinate.artifactKey) {
+                nodeEdges[coord.artifactKey] = setOf(targetNode.artifact.coordinate.artifactKey)
+            }
+            return targetNode
         }
 
         val file = variant.files.firstOrNull { f ->
@@ -417,9 +472,9 @@ internal class DependencyGraphResolver(
             }
         }
 
-        val baseProps = PomModelMerger.buildProperties(coord, pom, parentProperties, emptyList())
+        val baseProps = PomModelMerger.buildProperties(coord, pom, parentProperties, emptyList(), childProperties)
         val activeProfiles = PomModelMerger.resolveActiveProfiles(pom.profiles, baseProps)
-        val properties = PomModelMerger.buildProperties(coord, pom, parentProperties, activeProfiles)
+        val properties = PomModelMerger.buildProperties(coord, pom, parentProperties, activeProfiles, childProperties)
 
         val currentMgmtRaw = pom.dependencyManagement + activeProfiles.flatMap { it.dependencyManagement }
         val importedBomMgmt = linkedMapOf<String, PomDependency>()
@@ -568,7 +623,12 @@ internal class DependencyGraphResolver(
                     listener?.onEvent(ResolutionEvent.DownloadStarted(artifact))
                     val relativePath = artifact.downloadUrl.removePrefix(artifact.repository.normalizedUrl).trimStart('/')
                     val outFile = File(outputDir, "${artifact.coordinate.groupId}-${artifact.fileName}")
-                    val res = fetcher.downloadFile(artifact.repository, relativePath, outFile)
+                    val res = fetcher.downloadFile(
+                        artifact.repository,
+                        relativePath,
+                        outFile,
+                        isDynamic = artifact.coordinate.isSnapshot
+                    )
                     when (res) {
                         is FetchResult.Found -> {
                             val (file, sha256) = res.value
