@@ -38,7 +38,20 @@ class MavenVersion(val raw: String) : Comparable<MavenVersion> {
     override fun equals(other: Any?): Boolean =
         other is MavenVersion && compareTo(other) == 0
 
-    override fun hashCode(): Int = parts.hashCode()
+    override fun hashCode(): Int {
+        var result = 1
+        for (part in parts) {
+            val partHash = when (part) {
+                is Part.Numeric -> part.value.hashCode()
+                is Part.Text -> {
+                    val lower = part.value.lowercase(Locale.US)
+                    SPECIAL_MEANINGS[lower] ?: lower.hashCode()
+                }
+            }
+            result = 31 * result + partHash
+        }
+        return result
+    }
 
     override fun toString(): String = raw
 
