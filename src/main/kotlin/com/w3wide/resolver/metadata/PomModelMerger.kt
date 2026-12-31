@@ -22,7 +22,7 @@ data class EffectivePom(
 )
 
 object PomModelMerger {
-    private val PROPERTY_REGEX = Regex("""\$\{([^}]+)}""")
+    private val PROPERTY_REGEX = Regex("""\$\{([^}]+)\}""")
 
     private val JAR_PACKAGING_TYPES = setOf(
         "jar",
