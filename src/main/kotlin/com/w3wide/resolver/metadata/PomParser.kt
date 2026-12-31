@@ -73,7 +73,10 @@ object PomParser {
         }
         val parser = factory.newSAXParser()
         val handler = PomSaxHandler()
-        parser.setProperty("http://xml.org/sax/properties/lexical-handler", handler)
+        try {
+            parser.setProperty("http://xml.org/sax/properties/lexical-handler", handler)
+        } catch (_: Exception) {
+        }
         parser.parse(InputSource(StringReader(xml)), handler)
         return handler.build()
     }
@@ -226,7 +229,7 @@ object PomParser {
                 profile.activeByDefault = text.equals("true", ignoreCase = true)
             } else if (pathEndsWith("profile", "activation", "property", "name")) {
                 profile.activationPropertyName = text.ifEmpty { null }
-            } else if (parentIs("properties") && pathContains("profile")) {
+            } else if (path.size == 5 && pathEndsWith("profile", "properties", tag)) {
                 if (tag.isNotEmpty()) {
                     profile.properties[tag] = text
                 }

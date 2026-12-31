@@ -51,11 +51,15 @@ object PomModelMerger {
     }
 
     fun resolveActiveProfiles(profiles: List<PomProfile>, properties: Map<String, String>): List<PomProfile> {
-        val negatedActivated = profiles.filter { profile ->
-            val propName = profile.activationPropertyName
-            propName != null && propName.startsWith("!") && !properties.containsKey(propName.substring(1))
+        val propertyActivated = profiles.filter { profile ->
+            val propName = profile.activationPropertyName ?: return@filter false
+            if (propName.startsWith("!")) {
+                !properties.containsKey(propName.substring(1))
+            } else {
+                properties.containsKey(propName)
+            }
         }
-        if (negatedActivated.isNotEmpty()) return negatedActivated
+        if (propertyActivated.isNotEmpty()) return propertyActivated
         return profiles.filter { it.activeByDefault }
     }
 
@@ -84,7 +88,8 @@ object PomModelMerger {
         requestedCoordinate: Coordinate,
         pom: PomModel,
         parentProperties: Map<String, String>,
-        activeProfiles: List<PomProfile>
+        activeProfiles: List<PomProfile>,
+        childProperties: Map<String, String> = emptyMap()
     ): Map<String, String> {
         val merged = linkedMapOf<String, String>()
         merged.putAll(parentProperties)
@@ -92,6 +97,7 @@ object PomModelMerger {
         for (profile in activeProfiles) {
             merged.putAll(profile.properties)
         }
+        merged.putAll(childProperties)
 
         val resolvedGroup = pom.groupId ?: pom.parent?.groupId ?: requestedCoordinate.groupId
         val resolvedArtifact = pom.artifactId ?: requestedCoordinate.artifactId
@@ -174,7 +180,12 @@ object PomModelMerger {
             val t = substituteProperties(dep.type, properties)
             val c = substituteProperties(dep.classifier, properties) ?: implicitClassifier(t)
             val key = managementKey(g, a, t, c)
-            val managed = dependencyManagement[key] ?: dependencyManagement[managementKey(g, a, "jar", c)]
+            val managed = dependencyManagement[key] ?: if (t == null) {
+                dependencyManagement[managementKey(g, a, "jar", c)]
+                    ?: dependencyManagement[managementKey(g, a, "aar", c)]
+            } else {
+                null
+            }
 
             val v = substituteProperties(dep.version, properties)?.takeIf { it.isNotBlank() }
                 ?: managed?.version?.takeIf { it.isNotBlank() }
@@ -190,9 +201,10 @@ object PomModelMerger {
                 managed?.exclusions.orEmpty()
             }.map { Exclusion(it.groupId, it.artifactId) }
 
-            val dedupKey = "$g:$a:$t:$c"
+            val normalizedExt = normalizePackagingToExtension(t)
+            val dedupKey = "$g:$a:$normalizedExt:${c.orEmpty()}"
             if (seen.add(dedupKey)) {
-                val ext = if (t != null) normalizePackagingToExtension(t) else null
+                val ext = if (t != null) normalizedExt else null
                 result.add(
                     NormalizedDependency(
                         coordinate = Coordinate(
