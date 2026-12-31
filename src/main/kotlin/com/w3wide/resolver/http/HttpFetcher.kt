@@ -56,7 +56,7 @@ class HttpFetcher(
                     throw ResolutionError.Network(url, response.code)
                 }
                 else -> {
-                    val bytes = response.body?.bytes() ?: throw ResolutionError.Network(url, response.code)
+                    val bytes = response.body.bytes()
                     cache?.putBytes(repository, relativePath, bytes)
                     FetchResult.Found(bytes.toString(Charsets.UTF_8), url, fromCache = false)
                 }
@@ -83,7 +83,7 @@ class HttpFetcher(
                 response.code == 404 -> return@withContext FetchResult.NotFound(url, 404)
                 !response.isSuccessful -> throw ResolutionError.Network(url, response.code)
                 else -> {
-                    val body = response.body ?: throw ResolutionError.Network(url, response.code)
+                    val body = response.body
                     val target = if (cache != null) {
                         cache.writeStreamAtomically(repository, relativePath) { temp ->
                             body.byteStream().use { input ->
@@ -113,7 +113,12 @@ class HttpFetcher(
 
         val sha256 = ArtifactCache.digest(downloaded, "SHA-256")
         if (verifyChecksums) {
-            verifyRemoteChecksum(repository, relativePath, downloaded, sha256)
+            try {
+                verifyRemoteChecksum(repository, relativePath, downloaded, sha256)
+            } catch (t: Throwable) {
+                downloaded.delete()
+                throw t
+            }
         }
 
         val finalFile = if (outputFile != null && downloaded.canonicalPath != outputFile.canonicalPath) {
