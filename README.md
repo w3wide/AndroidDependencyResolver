@@ -17,7 +17,7 @@ Lightweight, Android-first Kotlin/JVM Maven & Gradle Module Metadata (`.module` 
 <!-- x-release-please-start-version -->
 ```kotlin
 dependencies {
-    implementation("com.w3wide:android-dependency-resolver:0.1.2")
+    implementation("com.w3wide:android-dependency-resolver:0.2.0")
 }
 ```
 <!-- x-release-please-end -->
