@@ -161,11 +161,13 @@ class HttpFetcher(
         val sha256Result = fetchText(repository, "$relativePath.sha256", isDynamic = isDynamic)
         if (sha256Result is FetchResult.Found) {
             val expected = sha256Result.value.trim().split(Regex("\\s+")).firstOrNull()?.lowercase()
-            if (!expected.isNullOrEmpty() && expected != localSha256.lowercase()) {
-                file.delete()
-                throw ResolutionError.ChecksumMismatch(url, "SHA-256", expected, localSha256)
+            if (!expected.isNullOrEmpty()) {
+                if (expected != localSha256.lowercase()) {
+                    file.delete()
+                    throw ResolutionError.ChecksumMismatch(url, "SHA-256", expected, localSha256)
+                }
+                return
             }
-            return
         }
 
         val sha1Result = fetchText(repository, "$relativePath.sha1", isDynamic = isDynamic)
