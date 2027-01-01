@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/w3wide/AndroidDependencyResolver/compare/v0.2.0...v0.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **metadata:** allow single-level sibling relative file urls for Guava modules ([e2c1c39](https://github.com/w3wide/AndroidDependencyResolver/commit/e2c1c3999b40a95ad352284c10bf56d55a218326))
+
 ## [0.2.0](https://github.com/w3wide/AndroidDependencyResolver/compare/v0.1.2...v0.2.0) (2027-01-01)
 
 
