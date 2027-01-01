@@ -1,6 +1,7 @@
 package com.w3wide.resolver.metadata
 
 import org.xml.sax.Attributes
+import org.xml.sax.EntityResolver
 import org.xml.sax.InputSource
 import org.xml.sax.helpers.DefaultHandler
 import java.io.StringReader
@@ -16,7 +17,11 @@ data class MavenMetadata(
     fun resolveSnapshotVersion(baseSnapshotVersion: String): String? {
         val ts = snapshotTimestamp ?: return null
         val build = snapshotBuildNumber ?: return null
-        val base = baseSnapshotVersion.removeSuffix("-SNAPSHOT")
+        val base = if (baseSnapshotVersion.endsWith("-SNAPSHOT", ignoreCase = true)) {
+            baseSnapshotVersion.dropLast(9)
+        } else {
+            baseSnapshotVersion
+        }
         return "$base-$ts-$build"
     }
 }
@@ -27,14 +32,23 @@ object MavenMetadataParser {
         val factory = SAXParserFactory.newInstance().apply {
             isNamespaceAware = false
             isValidating = false
-            try {
-                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            } catch (_: Exception) {
-            }
+            setFeatureSafe("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setFeatureSafe("http://xml.org/sax/features/external-general-entities", false)
+            setFeatureSafe("http://xml.org/sax/features/external-parameter-entities", false)
+            setFeatureSafe("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
         }
+        val parser = factory.newSAXParser()
+        parser.xmlReader.entityResolver = EntityResolver { _, _ -> InputSource(StringReader("")) }
         val handler = MetadataHandler()
-        factory.newSAXParser().parse(InputSource(StringReader(xml)), handler)
+        parser.parse(InputSource(StringReader(xml)), handler)
         return handler.build()
+    }
+
+    private fun SAXParserFactory.setFeatureSafe(feature: String, value: Boolean) {
+        try {
+            setFeature(feature, value)
+        } catch (_: Exception) {
+        }
     }
 
     private class MetadataHandler : DefaultHandler() {

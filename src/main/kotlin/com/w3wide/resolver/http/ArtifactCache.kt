@@ -15,8 +15,14 @@ class ArtifactCache(
     private val dynamicMetadataTtlMillis: Long = TimeUnit.HOURS.toMillis(1),
     private val negativeEntryTtlMillis: Long = TimeUnit.HOURS.toMillis(6)
 ) {
-    fun fileFor(repository: MavenRepository, relativePath: String): File =
-        File(File(rootDir, sanitizeRepoName(repository.name)), relativePath.trimStart('/'))
+    fun fileFor(repository: MavenRepository, relativePath: String): File {
+        val repoDir = File(rootDir, sanitizeRepoName(repository.name)).canonicalFile
+        val target = File(repoDir, relativePath.trimStart('/')).canonicalFile
+        if (!target.toPath().startsWith(repoDir.toPath())) {
+            throw SecurityException("Path traversal blocked in cache path: $relativePath")
+        }
+        return target
+    }
 
     private fun negativeMarkerFor(repository: MavenRepository, relativePath: String): File {
         val target = fileFor(repository, relativePath)

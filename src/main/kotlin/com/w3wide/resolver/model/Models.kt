@@ -30,6 +30,13 @@ data class Coordinate(
     val classifier: String? = null,
     val extension: String? = null
 ) {
+    init {
+        validateSegment(groupId, "groupId")
+        validateSegment(artifactId, "artifactId")
+        validateSegment(version, "version")
+        classifier?.let { validateSegment(it, "classifier") }
+        extension?.let { validateSegment(it, "extension") }
+    }
     val moduleKey: ModuleKey
         get() = ModuleKey(groupId, artifactId)
 
@@ -73,6 +80,12 @@ data class Coordinate(
         private val DECLARATION_REGEX = Regex(
             """^\s*(?:[a-zA-Z][a-zA-Z0-9_]*\s*\(?\s*)?["']([^"']+)["']\s*\)?\s*$"""
         )
+
+        private fun validateSegment(value: String, label: String) {
+            if (value.contains('/') || value.contains('\\') || value == ".." || value.contains('\u0000')) {
+                throw ResolutionError.InvalidCoordinate("Invalid $label segment '$value'")
+            }
+        }
 
         fun parse(raw: String): Coordinate {
             val trimmed = raw.trim()
@@ -123,7 +136,8 @@ data class ResolvedArtifact(
     val classifier: String? = null,
     val file: File? = null,
     val sha256: String? = null,
-    val isRoot: Boolean = false
+    val isRoot: Boolean = false,
+    val relativePath: String? = null
 ) {
     val fileName: String
         get() = downloadUrl.substringAfterLast('/')
