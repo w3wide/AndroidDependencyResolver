@@ -1,13 +1,21 @@
 package com.w3wide.resolver
 
+import com.w3wide.resolver.model.ArtifactKey
+import com.w3wide.resolver.model.ConflictReason
+import com.w3wide.resolver.model.ResolutionError
+import com.w3wide.resolver.model.ResolutionEvent
+import com.w3wide.resolver.model.ResolutionListener
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DependencyGraphResolverEdgeTest {
@@ -129,8 +137,75 @@ class DependencyGraphResolverEdgeTest {
             val full = fullResolver.resolve("com.example:root:1.0")
             val shared = full.artifacts.firstOrNull { it.coordinate.artifactId == "shared" }
             assertTrue(shared != null && shared.coordinate.version == "2.5")
+            assertEquals(
+                listOf(ArtifactKey("com.example", "a"), ArtifactKey("com.example", "shared")),
+                full.dependencyTree[ArtifactKey("com.example", "root")]
+            )
+            val conflict = full.conflicts.firstOrNull { it.module.artifactId == "shared" }
+            assertTrue(conflict != null)
+            assertEquals("1.0", conflict.previousVersion)
+            assertEquals("2.5", conflict.winningVersion)
+            assertEquals(ConflictReason.HIGHER_VERSION, conflict.reason)
+            assertEquals("a", conflict.requestedBy?.artifactId)
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun `emits download progress and supports offlineOnly cache mode`() = runTest {
+        val payload = ByteArray(150 * 1024) { (it % 127).toByte() }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/com/example/big/1.0/big-1.0.module" -> MockResponse().setResponseCode(404)
+                "/com/example/big/1.0/big-1.0.pom" -> MockResponse().setBody(
+                    "<project><groupId>com.example</groupId><artifactId>big</artifactId><version>1.0</version></project>"
+                )
+                "/com/example/big/1.0/big-1.0.jar" -> MockResponse().setBody(Buffer().write(payload))
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val cacheDir = Files.createTempDirectory("adr-offline-cache").toFile()
+        val outDir = Files.createTempDirectory("adr-offline-out").toFile()
+        val progressEvents = CopyOnWriteArrayList<ResolutionEvent.DownloadProgress>()
+        try {
+            val onlineResolver = AndroidResolver.create {
+                clearDefaultRepositories()
+                addRepository("local", server.url("/").toString())
+                this.cacheDir = cacheDir
+                verifyChecksums = false
+                listener = ResolutionListener { event ->
+                    if (event is ResolutionEvent.DownloadProgress) progressEvents.add(event)
+                }
+            }
+            val online = onlineResolver.resolveAndDownload("com.example:big:1.0", outDir)
+            assertEquals(1, online.binaryArtifacts.size)
+            assertTrue(progressEvents.isNotEmpty())
+            assertEquals(payload.size.toLong(), progressEvents.last().bytesRead)
+            assertEquals(payload.size.toLong(), progressEvents.last().totalBytes)
+
+            val requestsBeforeOffline = server.requestCount
+            val offlineResolver = AndroidResolver.create {
+                clearDefaultRepositories()
+                addRepository("local", server.url("/").toString())
+                this.cacheDir = cacheDir
+                verifyChecksums = false
+                offlineOnly = true
+            }
+            val offlineHit = offlineResolver.resolveAndDownload("com.example:big:1.0", outDir)
+            assertEquals(1, offlineHit.binaryArtifacts.size)
+            assertEquals(requestsBeforeOffline, server.requestCount)
+
+            assertFailsWith<ResolutionError.NotFound> {
+                offlineResolver.resolve("com.example:uncached:1.0")
+            }
+            assertEquals(requestsBeforeOffline, server.requestCount)
+        } finally {
+            server.shutdown()
+            cacheDir.deleteRecursively()
+            outDir.deleteRecursively()
         }
     }
 

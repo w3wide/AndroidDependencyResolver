@@ -12,6 +12,7 @@ import com.w3wide.resolver.metadata.PomModelMerger
 import com.w3wide.resolver.metadata.PomParser
 import com.w3wide.resolver.metadata.VariantSelector
 import com.w3wide.resolver.model.ArtifactKey
+import com.w3wide.resolver.model.ConflictReason
 import com.w3wide.resolver.model.Coordinate
 import com.w3wide.resolver.model.Exclusion
 import com.w3wide.resolver.model.MetadataSource
@@ -22,6 +23,7 @@ import com.w3wide.resolver.model.ResolutionListener
 import com.w3wide.resolver.model.ResolutionResult
 import com.w3wide.resolver.model.ResolutionWarning
 import com.w3wide.resolver.model.ResolvedArtifact
+import com.w3wide.resolver.model.VersionConflict
 import com.w3wide.resolver.repo.MavenRepository
 import com.w3wide.resolver.repo.SmartRepoRouter
 import kotlinx.coroutines.CancellationException
@@ -46,6 +48,7 @@ internal class DependencyGraphResolver(
     private val listener: ResolutionListener?
 ) {
     private val warnings = CopyOnWriteArrayList<ResolutionWarning>()
+    private val conflicts = CopyOnWriteArrayList<VersionConflict>()
     private val resolvedNodes = ConcurrentHashMap<ArtifactKey, ResolvedNode>()
     private val nodeEdges = ConcurrentHashMap<ArtifactKey, Set<ArtifactKey>>()
     private val moduleConstraints = ConcurrentHashMap<ModuleKey, String>()
@@ -126,6 +129,15 @@ internal class DependencyGraphResolver(
                     val existingVersion = queuedVersions[resolvedDepCoord.artifactKey]
                     if (existingVersion != null) {
                         if (MavenVersion.compareAndroidFirst(resolvedDepCoord.version, existingVersion) > 0) {
+                            conflicts.add(
+                                VersionConflict(
+                                    module = resolvedDepCoord.artifactKey,
+                                    previousVersion = existingVersion,
+                                    winningVersion = resolvedDepCoord.version,
+                                    reason = ConflictReason.HIGHER_VERSION,
+                                    requestedBy = node.artifact.coordinate
+                                )
+                            )
                             queuedVersions[resolvedDepCoord.artifactKey] = resolvedDepCoord.version
                             val mergedExclusions = exclusions + dep.exclusions
                             queue.add(resolvedDepCoord to mergedExclusions)
@@ -165,6 +177,25 @@ internal class DependencyGraphResolver(
         val finalArtifacts = (if (reachable.isNotEmpty()) reachable.mapNotNull { resolvedNodes[it]?.artifact } else resolvedNodes.values.map { it.artifact })
             .sortedWith(compareByDescending<ResolvedArtifact> { it.isRoot }.thenBy { it.coordinate.toString() })
 
+        val dependencyTree = buildMap {
+            for (key in (if (reachable.isNotEmpty()) reachable else resolvedNodes.keys)) {
+                val resolvedChildren = mutableListOf<ArtifactKey>()
+                val seenHop = mutableSetOf<ArtifactKey>()
+                val stack = ArrayDeque<ArtifactKey>()
+                nodeEdges[key].orEmpty().forEach { stack.add(it) }
+                while (stack.isNotEmpty()) {
+                    val child = stack.removeFirst()
+                    if (!seenHop.add(child)) continue
+                    if (resolvedNodes.containsKey(child)) {
+                        resolvedChildren.add(child)
+                    } else {
+                        nodeEdges[child].orEmpty().forEach { stack.add(it) }
+                    }
+                }
+                put(key, resolvedChildren)
+            }
+        }
+
         val outputArtifacts = if (downloadToDir != null) {
             downloadAll(finalArtifacts, downloadToDir)
         } else {
@@ -175,7 +206,9 @@ internal class DependencyGraphResolver(
             root = rootCoord,
             artifacts = outputArtifacts,
             warnings = warnings.toList(),
-            elapsedMillis = System.currentTimeMillis() - startMs
+            elapsedMillis = System.currentTimeMillis() - startMs,
+            dependencyTree = dependencyTree,
+            conflicts = conflicts.toList()
         )
     }
 
@@ -317,6 +350,15 @@ internal class DependencyGraphResolver(
             ).first
             if (targetNode != null && coord.artifactKey != targetNode.artifact.coordinate.artifactKey) {
                 nodeEdges[coord.artifactKey] = setOf(targetNode.artifact.coordinate.artifactKey)
+                conflicts.add(
+                    VersionConflict(
+                        module = targetNode.artifact.coordinate.artifactKey,
+                        previousVersion = coord.version,
+                        winningVersion = targetNode.version,
+                        reason = ConflictReason.AVAILABLE_AT_REDIRECT,
+                        requestedBy = coord
+                    )
+                )
             }
             return targetNode
         }
@@ -399,6 +441,15 @@ internal class DependencyGraphResolver(
 
         effective.relocation?.let { relocated ->
             if (relocated != coord) {
+                conflicts.add(
+                    VersionConflict(
+                        module = relocated.artifactKey,
+                        previousVersion = coord.version,
+                        winningVersion = relocated.version,
+                        reason = ConflictReason.RELOCATION,
+                        requestedBy = coord
+                    )
+                )
                 return processCoordinate(relocated, exclusions, isRoot, redirectDepth + 1).first
             }
         }
@@ -627,7 +678,10 @@ internal class DependencyGraphResolver(
                         artifact.repository,
                         relativePath,
                         outFile,
-                        isDynamic = artifact.coordinate.isSnapshot
+                        isDynamic = artifact.coordinate.isSnapshot,
+                        onProgress = { bytesRead, totalBytes ->
+                            listener?.onEvent(ResolutionEvent.DownloadProgress(artifact, bytesRead, totalBytes))
+                        }
                     )
                     when (res) {
                         is FetchResult.Found -> {

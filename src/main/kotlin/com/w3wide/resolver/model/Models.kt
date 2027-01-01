@@ -138,11 +138,28 @@ data class ResolutionWarning(
     val cause: Throwable? = null
 )
 
+enum class ConflictReason {
+    HIGHER_VERSION,
+    PLATFORM_CONSTRAINT,
+    AVAILABLE_AT_REDIRECT,
+    RELOCATION
+}
+
+data class VersionConflict(
+    val module: ArtifactKey,
+    val previousVersion: String,
+    val winningVersion: String,
+    val reason: ConflictReason,
+    val requestedBy: Coordinate? = null
+)
+
 data class ResolutionResult(
     val root: Coordinate,
     val artifacts: List<ResolvedArtifact>,
     val warnings: List<ResolutionWarning> = emptyList(),
-    val elapsedMillis: Long = 0L
+    val elapsedMillis: Long = 0L,
+    val dependencyTree: Map<ArtifactKey, List<ArtifactKey>> = emptyMap(),
+    val conflicts: List<VersionConflict> = emptyList()
 ) {
     val files: List<File>
         get() = artifacts.mapNotNull { it.file }
@@ -164,6 +181,7 @@ sealed class ResolutionEvent {
         val targetCoordinate: Coordinate
     ) : ResolutionEvent()
     data class DownloadStarted(val artifact: ResolvedArtifact) : ResolutionEvent()
+    data class DownloadProgress(val artifact: ResolvedArtifact, val bytesRead: Long, val totalBytes: Long) : ResolutionEvent()
     data class DownloadCompleted(val artifact: ResolvedArtifact, val file: File, val fromCache: Boolean) : ResolutionEvent()
     data class Warning(val warning: ResolutionWarning) : ResolutionEvent()
 }

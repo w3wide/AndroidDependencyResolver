@@ -23,7 +23,8 @@ class AndroidResolver private constructor(
         client = config.okHttpClient,
         cache = cache,
         forceRefresh = config.forceRefresh,
-        verifyChecksums = config.verifyChecksums
+        verifyChecksums = config.verifyChecksums,
+        offlineOnly = config.offlineOnly
     )
     private val variantSelector = VariantSelector(
         targetJvmVersion = config.targetJvmVersion,
@@ -69,6 +70,7 @@ class AndroidResolver private constructor(
         val enableSnapshots: Boolean,
         val forceRefresh: Boolean,
         val verifyChecksums: Boolean,
+        val offlineOnly: Boolean = false,
         val skipTransitive: Boolean,
         val maxConcurrency: Int,
         val exclusions: List<Exclusion>,
@@ -85,6 +87,7 @@ class AndroidResolver private constructor(
         var enableSnapshots: Boolean = false
         var forceRefresh: Boolean = false
         var verifyChecksums: Boolean = true
+        var offlineOnly: Boolean = false
         var skipTransitive: Boolean = false
         var maxConcurrency: Int = 8
         var listener: ResolutionListener? = null
@@ -131,6 +134,7 @@ class AndroidResolver private constructor(
                     enableSnapshots = enableSnapshots,
                     forceRefresh = forceRefresh,
                     verifyChecksums = verifyChecksums,
+                    offlineOnly = offlineOnly,
                     skipTransitive = skipTransitive,
                     maxConcurrency = maxConcurrency,
                     exclusions = exclusions.toList(),

@@ -12,6 +12,8 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -25,7 +27,8 @@ class HttpFetcher(
     private val client: OkHttpClient = defaultClient(),
     private val cache: ArtifactCache? = null,
     private val forceRefresh: Boolean = false,
-    private val verifyChecksums: Boolean = true
+    private val verifyChecksums: Boolean = true,
+    private val offlineOnly: Boolean = false
 ) {
     suspend fun fetchText(
         repository: MavenRepository,
@@ -37,9 +40,12 @@ class HttpFetcher(
             if (c.isKnownMissing(repository, relativePath, forceRefresh)) {
                 return@withContext FetchResult.NotFound(url, 404)
             }
-            c.getCachedBytes(repository, relativePath, isDynamic, forceRefresh)?.let { cached ->
+            c.getCachedBytes(repository, relativePath, isDynamic, forceRefresh, ignoreTtl = offlineOnly)?.let { cached ->
                 return@withContext FetchResult.Found(cached.toString(Charsets.UTF_8), url, fromCache = true)
             }
+        }
+        if (offlineOnly) {
+            return@withContext FetchResult.NotFound(url, 0)
         }
 
         val request = buildRequest(repository, url)
@@ -68,14 +74,20 @@ class HttpFetcher(
         repository: MavenRepository,
         relativePath: String,
         outputFile: File? = null,
-        isDynamic: Boolean = false
+        isDynamic: Boolean = false,
+        onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)? = null
     ): FetchResult<Pair<File, String?>> = withContext(Dispatchers.IO) {
         val url = repository.urlFor(relativePath)
-        val cached = cache?.getCachedFile(repository, relativePath, forceRefresh, isDynamic)
+        val cached = cache?.getCachedFile(repository, relativePath, forceRefresh, isDynamic, ignoreTtl = offlineOnly)
         if (cached != null) {
             val finalFile = if (outputFile != null) copyToOutput(cached, outputFile) else cached
             val sha = ArtifactCache.digest(finalFile, "SHA-256")
+            val size = finalFile.length()
+            onProgress?.invoke(size, size)
             return@withContext FetchResult.Found(finalFile to sha, url, fromCache = true)
+        }
+        if (offlineOnly) {
+            return@withContext FetchResult.NotFound(url, 0)
         }
 
         val request = buildRequest(repository, url)
@@ -86,10 +98,13 @@ class HttpFetcher(
                 !response.isSuccessful -> throw ResolutionError.Network(url, response.code)
                 else -> {
                     val body = response.body
+                    val totalBytes = body.contentLength()
                     val target = if (cache != null) {
                         cache.writeStreamAtomically(repository, relativePath) { temp ->
                             body.byteStream().use { input ->
-                                temp.outputStream().use { output -> input.copyTo(output) }
+                                temp.outputStream().use { output ->
+                                    copyStreamWithProgress(input, output, totalBytes, onProgress)
+                                }
                             }
                         }
                     } else {
@@ -100,7 +115,9 @@ class HttpFetcher(
                         val temp = File.createTempFile("${dest.name}.", ".tmp", parent)
                         try {
                             body.byteStream().use { input ->
-                                temp.outputStream().use { output -> input.copyTo(output) }
+                                temp.outputStream().use { output ->
+                                    copyStreamWithProgress(input, output, totalBytes, onProgress)
+                                }
                             }
                             ArtifactCache.moveReplacing(temp, dest)
                         } catch (t: Throwable) {
@@ -163,6 +180,34 @@ class HttpFetcher(
         }
     }
 
+    private fun copyStreamWithProgress(
+        input: InputStream,
+        output: OutputStream,
+        totalBytes: Long,
+        onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)?
+    ) {
+        if (onProgress == null) {
+            input.copyTo(output)
+            return
+        }
+        val buffer = ByteArray(16 * 1024)
+        var bytesRead = 0L
+        var lastReported = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            output.write(buffer, 0, read)
+            bytesRead += read
+            if (bytesRead - lastReported >= PROGRESS_NOTIFY_BYTES || (totalBytes > 0 && bytesRead >= totalBytes)) {
+                onProgress(bytesRead, totalBytes)
+                lastReported = bytesRead
+            }
+        }
+        if (bytesRead != lastReported || bytesRead == 0L) {
+            onProgress(bytesRead, totalBytes)
+        }
+    }
+
     private fun copyToOutput(source: File, outputFile: File): File {
         val parent = outputFile.parentFile ?: File(".")
         parent.mkdirs()
@@ -209,6 +254,8 @@ class HttpFetcher(
         }
 
     companion object {
+        private const val PROGRESS_NOTIFY_BYTES = 64L * 1024L
+
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)

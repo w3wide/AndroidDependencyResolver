@@ -27,13 +27,16 @@ class ArtifactCache(
         repository: MavenRepository,
         relativePath: String,
         isDynamic: Boolean,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        ignoreTtl: Boolean = false
     ): ByteArray? {
         if (forceRefresh) return null
         val file = fileFor(repository, relativePath)
         if (!file.isFile || file.length() == 0L) return null
-        val ttl = if (isDynamic) dynamicMetadataTtlMillis else releaseMetadataTtlMillis
-        if (System.currentTimeMillis() - file.lastModified() > ttl) return null
+        if (!ignoreTtl) {
+            val ttl = if (isDynamic) dynamicMetadataTtlMillis else releaseMetadataTtlMillis
+            if (System.currentTimeMillis() - file.lastModified() > ttl) return null
+        }
         return file.readBytes()
     }
 
@@ -41,12 +44,13 @@ class ArtifactCache(
         repository: MavenRepository,
         relativePath: String,
         forceRefresh: Boolean,
-        isDynamic: Boolean = false
+        isDynamic: Boolean = false,
+        ignoreTtl: Boolean = false
     ): File? {
         if (forceRefresh) return null
         val file = fileFor(repository, relativePath)
         if (!file.isFile || file.length() == 0L) return null
-        if (isDynamic && System.currentTimeMillis() - file.lastModified() > dynamicMetadataTtlMillis) {
+        if (!ignoreTtl && isDynamic && System.currentTimeMillis() - file.lastModified() > dynamicMetadataTtlMillis) {
             return null
         }
         return file
