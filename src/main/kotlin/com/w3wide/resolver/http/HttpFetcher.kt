@@ -2,12 +2,15 @@ package com.w3wide.resolver.http
 
 import com.w3wide.resolver.model.ResolutionError
 import com.w3wide.resolver.repo.MavenRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -38,11 +41,11 @@ class HttpFetcher(
     ): FetchResult<String> = withContext(Dispatchers.IO) {
         val url = repository.urlFor(relativePath)
         cache?.let { c ->
-            if (c.isKnownMissing(repository, relativePath, forceRefresh)) {
-                return@withContext FetchResult.NotFound(url, 404)
-            }
             c.getCachedBytes(repository, relativePath, isDynamic, forceRefresh, ignoreTtl = offlineOnly)?.let { cached ->
                 return@withContext FetchResult.Found(cached.toString(Charsets.UTF_8), url, fromCache = true)
+            }
+            if (c.isKnownMissing(repository, relativePath, forceRefresh)) {
+                return@withContext FetchResult.NotFound(url, 404)
             }
         }
         if (offlineOnly) {
@@ -81,10 +84,14 @@ class HttpFetcher(
         val url = repository.urlFor(relativePath)
         val cached = cache?.getCachedFile(repository, relativePath, forceRefresh, isDynamic, ignoreTtl = offlineOnly)
         if (cached != null) {
-            val finalFile = if (outputFile != null) copyToOutput(cached, outputFile) else cached
+            val finalFile = if (outputFile != null && cached.canonicalPath != outputFile.canonicalPath) {
+                copyToOutput(cached, outputFile)
+            } else {
+                cached
+            }
             val sha = ArtifactCache.digest(finalFile, "SHA-256")
             val size = finalFile.length()
-            onProgress?.invoke(size, size)
+            notifyProgress(onProgress, size, size)
             return@withContext FetchResult.Found(finalFile to sha, url, fromCache = true)
         }
         if (offlineOnly) {
@@ -136,9 +143,9 @@ class HttpFetcher(
         if (verifyChecksums) {
             try {
                 verifyRemoteChecksum(repository, relativePath, downloaded, sha256, isDynamic)
-            } catch (t: Throwable) {
+            } catch (e: ResolutionError.ChecksumMismatch) {
                 downloaded.delete()
-                throw t
+                throw e
             }
         }
 
@@ -183,6 +190,20 @@ class HttpFetcher(
         }
     }
 
+    private fun notifyProgress(
+        onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)?,
+        bytesRead: Long,
+        totalBytes: Long
+    ) {
+        if (onProgress == null) return
+        try {
+            onProgress(bytesRead, totalBytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun copyStreamWithProgress(
         input: InputStream,
         output: OutputStream,
@@ -202,12 +223,12 @@ class HttpFetcher(
             output.write(buffer, 0, read)
             bytesRead += read
             if (bytesRead - lastReported >= PROGRESS_NOTIFY_BYTES || (totalBytes > 0 && bytesRead >= totalBytes)) {
-                onProgress(bytesRead, totalBytes)
+                notifyProgress(onProgress, bytesRead, totalBytes)
                 lastReported = bytesRead
             }
         }
         if (bytesRead != lastReported || bytesRead == 0L) {
-            onProgress(bytesRead, totalBytes)
+            notifyProgress(onProgress, bytesRead, totalBytes)
         }
     }
 
@@ -236,7 +257,9 @@ class HttpFetcher(
     }
 
     private suspend fun executeWithRetry(repository: MavenRepository, request: Request): Response {
-        val isJitPack = repository.normalizedUrl.contains("jitpack.io", ignoreCase = true)
+        val host = repository.normalizedUrl.toHttpUrlOrNull()?.host.orEmpty()
+        val isJitPack = host.equals("jitpack.io", ignoreCase = true) ||
+            host.endsWith(".jitpack.io", ignoreCase = true)
         val maxRetries = if (isJitPack) JITPACK_MAX_RETRIES else 0
         var attempt = 0
         while (true) {
@@ -251,6 +274,7 @@ class HttpFetcher(
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun execute(request: Request): Response =
         suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
@@ -264,7 +288,9 @@ class HttpFetcher(
 
                 override fun onResponse(call: Call, response: Response) {
                     if (continuation.isActive) {
-                        continuation.resume(response)
+                        continuation.resume(response) { _, res, _ ->
+                            res.close()
+                        }
                     } else {
                         response.close()
                     }

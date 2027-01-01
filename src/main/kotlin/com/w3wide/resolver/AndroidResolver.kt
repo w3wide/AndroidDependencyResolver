@@ -81,7 +81,7 @@ class AndroidResolver private constructor(
         private val customRepositories = mutableListOf<MavenRepository>()
         private var useDefaultRepositories = true
         var cacheDir: File? = null
-        var okHttpClient: OkHttpClient = HttpFetcher.defaultClient()
+        var okHttpClient: OkHttpClient? = null
         var targetJvmVersion: Int = 17
         var preferRuntime: Boolean = true
         var enableSnapshots: Boolean = false
@@ -128,7 +128,7 @@ class AndroidResolver private constructor(
                 Config(
                     repositories = repos,
                     cacheDir = cacheDir,
-                    okHttpClient = okHttpClient,
+                    okHttpClient = okHttpClient ?: HttpFetcher.defaultClient(),
                     targetJvmVersion = targetJvmVersion,
                     preferRuntime = preferRuntime,
                     enableSnapshots = enableSnapshots,

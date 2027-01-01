@@ -82,7 +82,7 @@ data class Coordinate(
         )
 
         private fun validateSegment(value: String, label: String) {
-            if (value.contains('/') || value.contains('\\') || value == ".." || value.contains('\u0000')) {
+            if (value.isBlank() || value == "." || value == ".." || value.contains('/') || value.contains('\\') || value.contains('\u0000')) {
                 throw ResolutionError.InvalidCoordinate("Invalid $label segment '$value'")
             }
         }
@@ -140,7 +140,7 @@ data class ResolvedArtifact(
     val relativePath: String? = null
 ) {
     val fileName: String
-        get() = downloadUrl.substringAfterLast('/')
+        get() = downloadUrl.substringBefore('?').substringBefore('#').substringAfterLast('/')
 
     val isBinary: Boolean
         get() = extension == "jar" || extension == "aar"

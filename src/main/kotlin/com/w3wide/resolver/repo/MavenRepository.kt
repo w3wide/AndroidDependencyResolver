@@ -75,23 +75,27 @@ class SmartRepoRouter(
         if (isSnapshot && repo.snapshotsOnly) {
             return 1
         }
+        val isGoogle = repo.normalizedUrl.equals(MavenRepository.GOOGLE_MAVEN.normalizedUrl, ignoreCase = true)
+        val isCentral = repo.normalizedUrl.equals(MavenRepository.MAVEN_CENTRAL.normalizedUrl, ignoreCase = true)
+        val isJitPack = repo.normalizedUrl.equals(MavenRepository.JITPACK.normalizedUrl, ignoreCase = true)
+
         return when {
-            googlePrefixes.any { group.startsWith(it) } -> when (repo.name) {
-                MavenRepository.GOOGLE_MAVEN.name -> 10
-                MavenRepository.MAVEN_CENTRAL.name -> 20
-                MavenRepository.JITPACK.name -> 30
+            googlePrefixes.any { group.startsWith(it) } -> when {
+                isGoogle -> 10
+                isCentral -> 20
+                isJitPack -> 30
                 else -> 15
             }
-            group.startsWith("com.github.") -> when (repo.name) {
-                MavenRepository.JITPACK.name -> 10
-                MavenRepository.MAVEN_CENTRAL.name -> 20
-                MavenRepository.GOOGLE_MAVEN.name -> 30
+            group.startsWith("com.github.") -> when {
+                isJitPack -> 10
+                isCentral -> 20
+                isGoogle -> 30
                 else -> 15
             }
-            else -> when (repo.name) {
-                MavenRepository.MAVEN_CENTRAL.name -> 10
-                MavenRepository.GOOGLE_MAVEN.name -> 20
-                MavenRepository.JITPACK.name -> 30
+            else -> when {
+                isCentral -> 10
+                isGoogle -> 20
+                isJitPack -> 30
                 else -> 15
             }
         }

@@ -3,9 +3,6 @@ package com.w3wide.resolver.http
 import com.w3wide.resolver.repo.MavenRepository
 import java.io.File
 import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -16,9 +13,15 @@ class ArtifactCache(
     private val negativeEntryTtlMillis: Long = TimeUnit.HOURS.toMillis(6)
 ) {
     fun fileFor(repository: MavenRepository, relativePath: String): File {
-        val repoDir = File(rootDir, sanitizeRepoName(repository.name)).canonicalFile
+        val cacheRoot = rootDir.canonicalFile
+        val urlHash = sha256Short(repository.normalizedUrl)
+        val safeName = sanitizeRepoName(repository.name)
+        val repoDir = File(cacheRoot, "${safeName}_$urlHash").canonicalFile
+        if (!isInsideDirectory(repoDir, cacheRoot)) {
+            throw SecurityException("Path traversal blocked in repository cache dir: ${repository.name}")
+        }
         val target = File(repoDir, relativePath.trimStart('/')).canonicalFile
-        if (!target.toPath().startsWith(repoDir.toPath())) {
+        if (!isInsideDirectory(target, repoDir)) {
             throw SecurityException("Path traversal blocked in cache path: $relativePath")
         }
         return target
@@ -75,8 +78,7 @@ class ArtifactCache(
 
     fun markMissing(repository: MavenRepository, relativePath: String) {
         val marker = negativeMarkerFor(repository, relativePath)
-        marker.parentFile?.mkdirs()
-        marker.writeText(System.currentTimeMillis().toString())
+        writeAtomically(marker) { temp -> temp.writeText(System.currentTimeMillis().toString()) }
     }
 
     fun putBytes(repository: MavenRepository, relativePath: String, bytes: ByteArray): File {
@@ -111,24 +113,40 @@ class ArtifactCache(
     }
 
     companion object {
-        fun sanitizeRepoName(name: String): String =
-            name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        fun sanitizeRepoName(name: String): String {
+            val cleaned = name.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('.')
+            return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "repo" else cleaned
+        }
+
+        fun isInsideDirectory(candidate: File, parentDir: File): Boolean {
+            val parentPath = parentDir.canonicalPath
+            val candidatePath = candidate.canonicalPath
+            if (candidatePath == parentPath) return false
+            val prefix = if (parentPath.endsWith(File.separator)) parentPath else parentPath + File.separator
+            return candidatePath.startsWith(prefix)
+        }
+
+        private fun sha256Short(value: String): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            return md.digest(value.toByteArray(Charsets.UTF_8))
+                .take(4)
+                .joinToString("") { "%02x".format(it) }
+        }
 
         fun moveReplacing(source: File, target: File) {
-            try {
-                Files.move(
-                    source.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    source.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
+            target.parentFile?.mkdirs()
+            if (source.canonicalPath == target.canonicalPath) return
+            if (source.renameTo(target)) return
+            if (target.exists()) {
+                target.delete()
+                if (source.renameTo(target)) return
             }
+            source.inputStream().use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            source.delete()
         }
 
         fun digest(file: File, algorithm: String): String {
