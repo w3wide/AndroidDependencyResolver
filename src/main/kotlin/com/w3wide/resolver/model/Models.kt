@@ -3,6 +3,10 @@ package com.w3wide.resolver.model
 import com.w3wide.resolver.repo.MavenRepository
 import java.io.File
 
+internal fun String.isSafePathSegment(): Boolean =
+    isNotBlank() && this != "." && this != ".." &&
+        !contains('/') && !contains('\\') && !contains('\u0000')
+
 data class ModuleKey(
     val groupId: String,
     val artifactId: String
@@ -82,7 +86,7 @@ data class Coordinate(
         )
 
         private fun validateSegment(value: String, label: String) {
-            if (value.isBlank() || value == "." || value == ".." || value.contains('/') || value.contains('\\') || value.contains('\u0000')) {
+            if (!value.isSafePathSegment()) {
                 throw ResolutionError.InvalidCoordinate("Invalid $label segment '$value'")
             }
         }

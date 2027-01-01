@@ -22,8 +22,11 @@ class VariantSelector(
         return scored.maxByOrNull { it.second }?.first
     }
 
+    private fun Map<String, Any>.attr(key: String): String? = this[key] as? String
+    private fun Map<String, Any>.attrInt(key: String): Int? = (this[key] as? Number)?.toInt()
+
     fun isPlatformVariant(metadata: ModuleMetadata, variant: ModuleVariant): Boolean {
-        val category = (metadata.componentAttributes + variant.attributes)["org.gradle.category"] as? String
+        val category = (metadata.componentAttributes + variant.attributes).attr("org.gradle.category")
         return category == "platform" || category == "enforced-platform"
     }
 
@@ -41,27 +44,27 @@ class VariantSelector(
             return null
         }
 
-        val category = attrs["org.gradle.category"] as? String
+        val category = attrs.attr("org.gradle.category")
         if (category != null && category in rejectedCategories) {
             return null
         }
 
-        val env = attrs["org.gradle.jvm.environment"] as? String
+        val env = attrs.attr("org.gradle.jvm.environment")
         if (env == "non-jvm") {
             return null
         }
 
-        val platformType = attrs["org.jetbrains.kotlin.platform.type"] as? String
+        val platformType = attrs.attr("org.jetbrains.kotlin.platform.type")
         if (platformType != null && platformType !in setOf("androidJvm", "jvm", "common")) {
             return null
         }
 
-        val usage = attrs["org.gradle.usage"] as? String
+        val usage = attrs.attr("org.gradle.usage")
         if (usage != null && usage !in setOf("java-runtime", "java-api")) {
             return null
         }
 
-        val jvmVersion = (attrs["org.gradle.jvm.version"] as? Number)?.toInt()
+        val jvmVersion = attrs.attrInt("org.gradle.jvm.version")
         if (jvmVersion != null && jvmVersion > targetJvmVersion) {
             return null
         }
@@ -100,13 +103,13 @@ class VariantSelector(
             else -> 10
         }
 
-        score += when (attrs["org.gradle.dependency.bundling"] as? String) {
+        score += when (attrs.attr("org.gradle.dependency.bundling")) {
             "external" -> 15
             null -> 10
             else -> 0
         }
 
-        score += when (attrs["org.gradle.status"] as? String) {
+        score += when (attrs.attr("org.gradle.status")) {
             "release" -> 20
             "milestone" -> 10
             else -> 0
@@ -116,7 +119,7 @@ class VariantSelector(
             score += jvmVersion.coerceAtMost(targetJvmVersion)
         }
 
-        val libraryElements = attrs["org.gradle.libraryelements"] as? String
+        val libraryElements = attrs.attr("org.gradle.libraryelements")
         score += when (libraryElements) {
             "aar" -> 12
             "jar" -> 10

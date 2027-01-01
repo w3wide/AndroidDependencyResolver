@@ -1,5 +1,6 @@
 package com.w3wide.resolver.metadata
 
+import com.w3wide.resolver.model.isSafePathSegment
 import org.xml.sax.Attributes
 import org.xml.sax.EntityResolver
 import org.xml.sax.InputSource
@@ -17,7 +18,7 @@ data class MavenMetadata(
     fun resolveSnapshotVersion(baseSnapshotVersion: String): String? {
         val ts = snapshotTimestamp ?: return null
         val build = snapshotBuildNumber ?: return null
-        if (!isSafeToken(ts) || !isSafeToken(build)) return null
+        if (!ts.isSafePathSegment() || !build.isSafePathSegment()) return null
         val base = if (baseSnapshotVersion.endsWith("-SNAPSHOT", ignoreCase = true)) {
             baseSnapshotVersion.dropLast(9)
         } else {
@@ -25,10 +26,6 @@ data class MavenMetadata(
         }
         return "$base-$ts-$build"
     }
-
-    private fun isSafeToken(value: String): Boolean =
-        value.isNotBlank() && value != "." && value != ".." &&
-            !value.contains('/') && !value.contains('\\') && !value.contains('\u0000')
 }
 
 object MavenMetadataParser {

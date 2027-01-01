@@ -5,6 +5,7 @@ import com.w3wide.resolver.http.FetchResult
 import com.w3wide.resolver.http.HttpFetcher
 import com.w3wide.resolver.metadata.EffectivePom
 import com.w3wide.resolver.metadata.MavenMetadataParser
+import com.w3wide.resolver.metadata.ModuleDependency
 import com.w3wide.resolver.metadata.ModuleMetadataParser
 import com.w3wide.resolver.metadata.NormalizedDependency
 import com.w3wide.resolver.metadata.PomDependency
@@ -38,6 +39,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 private val SKIPPED_SCOPES = setOf("test", "provided", "import")
+private val PLATFORM_CATEGORIES = setOf("platform", "enforced-platform")
+
+private fun ModuleDependency.isPlatform(): Boolean =
+    attributes["org.gradle.category"] in PLATFORM_CATEGORIES
 
 internal class DependencyGraphResolver(
     private val router: SmartRepoRouter,
@@ -436,8 +441,7 @@ internal class DependencyGraphResolver(
         }
 
         for (dep in variant.dependencies) {
-            val category = dep.attributes["org.gradle.category"] as? String
-            if (category == "platform" || category == "enforced-platform") {
+            if (dep.isPlatform()) {
                 val depVersion = dep.version?.preferredVersion()
                     ?: variant.dependencyConstraints
                         .firstOrNull { it.group == dep.group && it.module == dep.module }
@@ -450,8 +454,7 @@ internal class DependencyGraphResolver(
         }
 
         val deps = variant.dependencies.mapNotNull { dep ->
-            val category = dep.attributes["org.gradle.category"] as? String
-            if (category == "platform" || category == "enforced-platform") {
+            if (dep.isPlatform()) {
                 return@mapNotNull null
             }
 
