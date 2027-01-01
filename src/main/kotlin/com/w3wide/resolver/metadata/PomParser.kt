@@ -1,6 +1,7 @@
 package com.w3wide.resolver.metadata
 
 import org.xml.sax.Attributes
+import org.xml.sax.EntityResolver
 import org.xml.sax.InputSource
 import org.xml.sax.ext.DefaultHandler2
 import java.io.StringReader
@@ -54,7 +55,8 @@ data class PomProfile(
     val activationPropertyName: String?,
     val properties: Map<String, String>,
     val dependencyManagement: List<PomDependency>,
-    val dependencies: List<PomDependency>
+    val dependencies: List<PomDependency>,
+    val activationPropertyValue: String? = null
 )
 
 object PomParser {
@@ -73,6 +75,7 @@ object PomParser {
         }
         val parser = factory.newSAXParser()
         val handler = PomSaxHandler()
+        parser.xmlReader.entityResolver = EntityResolver { _, _ -> InputSource(StringReader("")) }
         try {
             parser.setProperty("http://xml.org/sax/properties/lexical-handler", handler)
         } catch (_: Exception) {
@@ -229,6 +232,8 @@ object PomParser {
                 profile.activeByDefault = text.equals("true", ignoreCase = true)
             } else if (pathEndsWith("profile", "activation", "property", "name")) {
                 profile.activationPropertyName = text.ifEmpty { null }
+            } else if (pathEndsWith("profile", "activation", "property", "value")) {
+                profile.activationPropertyValue = text.ifEmpty { null }
             } else if (path.size == 5 && pathEndsWith("profile", "properties", tag)) {
                 if (tag.isNotEmpty()) {
                     profile.properties[tag] = text
@@ -373,6 +378,7 @@ object PomParser {
         var id: String? = null
         var activeByDefault: Boolean = false
         var activationPropertyName: String? = null
+        var activationPropertyValue: String? = null
         val properties = linkedMapOf<String, String>()
         val dependencyManagement = mutableListOf<PomDependency>()
         val dependencies = mutableListOf<PomDependency>()
@@ -383,7 +389,8 @@ object PomParser {
             activationPropertyName = activationPropertyName,
             properties = properties,
             dependencyManagement = dependencyManagement,
-            dependencies = dependencies
+            dependencies = dependencies,
+            activationPropertyValue = activationPropertyValue
         )
     }
 }

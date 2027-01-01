@@ -53,7 +53,14 @@ object PomModelMerger {
     fun resolveActiveProfiles(profiles: List<PomProfile>, properties: Map<String, String>): List<PomProfile> {
         val propertyActivated = profiles.filter { profile ->
             val propName = profile.activationPropertyName ?: return@filter false
-            if (propName.startsWith("!")) {
+            val expectedValue = profile.activationPropertyValue
+            if (expectedValue != null) {
+                if (expectedValue.startsWith("!")) {
+                    properties[propName] != expectedValue.substring(1)
+                } else {
+                    properties[propName] == expectedValue
+                }
+            } else if (propName.startsWith("!")) {
                 !properties.containsKey(propName.substring(1))
             } else {
                 properties.containsKey(propName)
@@ -199,7 +206,12 @@ object PomModelMerger {
                 dep.exclusions
             } else {
                 managed?.exclusions.orEmpty()
-            }.map { Exclusion(it.groupId, it.artifactId) }
+            }.map {
+                Exclusion(
+                    groupId = substituteProperties(it.groupId, properties) ?: it.groupId,
+                    artifactId = substituteProperties(it.artifactId, properties) ?: it.artifactId
+                )
+            }
 
             val normalizedExt = normalizePackagingToExtension(t)
             val dedupKey = "$g:$a:$normalizedExt:${c.orEmpty()}"
