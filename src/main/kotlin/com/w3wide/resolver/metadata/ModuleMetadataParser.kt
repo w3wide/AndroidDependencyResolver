@@ -3,13 +3,12 @@ package com.w3wide.resolver.metadata
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 data class ModuleMetadata(
     val formatVersion: String,
@@ -82,19 +81,19 @@ object ModuleMetadataParser {
     }
 
     fun parse(content: String): ModuleMetadata {
-        val root = json.parseToJsonElement(content).jsonObject
-        val formatVersion = root["formatVersion"]?.jsonPrimitive?.content
+        val root = json.parseToJsonElement(content) as? JsonObject
+            ?: throw IllegalArgumentException("Gradle module metadata root must be a JSON object")
+        val formatVersion = root["formatVersion"].asStringOrNull()
             ?: throw IllegalArgumentException("Missing 'formatVersion' in Gradle module metadata")
 
-        val componentAttributes = root["component"]
-            ?.jsonObject
+        val componentAttributes = (root["component"] as? JsonObject)
             ?.get("attributes")
-            ?.jsonObject
+            ?.let { it as? JsonObject }
             ?.let(::parseAttributes)
             .orEmpty()
 
-        val variants = root["variants"]?.jsonArray?.mapNotNull { element ->
-            parseVariant(element.jsonObject)
+        val variants = (root["variants"] as? JsonArray)?.mapNotNull { element ->
+            (element as? JsonObject)?.let(::parseVariant)
         }.orEmpty()
 
         return ModuleMetadata(
@@ -104,34 +103,37 @@ object ModuleMetadataParser {
         )
     }
 
-    private fun parseVariant(obj: JsonObject): ModuleVariant? {
-        val name = obj["name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return null
-        val attributes = obj["attributes"]?.jsonObject?.let(::parseAttributes).orEmpty()
+    private fun JsonElement?.asStringOrNull(): String? =
+        (this as? JsonPrimitive)?.contentOrNull
 
-        val availableAt = obj["available-at"]?.jsonObject?.let { aa ->
-            val url = aa["url"]?.jsonPrimitive?.content ?: return@let null
-            val group = aa["group"]?.jsonPrimitive?.content ?: return@let null
-            val module = aa["module"]?.jsonPrimitive?.content ?: return@let null
-            val version = aa["version"]?.jsonPrimitive?.content ?: return@let null
+    private fun parseVariant(obj: JsonObject): ModuleVariant? {
+        val name = obj["name"].asStringOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val attributes = (obj["attributes"] as? JsonObject)?.let(::parseAttributes).orEmpty()
+
+        val availableAt = (obj["available-at"] as? JsonObject)?.let { aa ->
+            val url = aa["url"].asStringOrNull()?.takeIf { isSafeRedirectUrl(it) } ?: return@let null
+            val group = aa["group"].asStringOrNull()?.takeIf { isSafeCoordSegment(it) } ?: return@let null
+            val module = aa["module"].asStringOrNull()?.takeIf { isSafeCoordSegment(it) } ?: return@let null
+            val version = aa["version"].asStringOrNull()?.takeIf { isSafeCoordSegment(it) } ?: return@let null
             AvailableAt(url = url, group = group, module = module, version = version)
         }
 
-        val files = obj["files"]?.jsonArray?.mapNotNull { el ->
-            val fileObj = el.jsonObject
-            val fileName = fileObj["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
-            val fileUrl = fileObj["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
+        val files = (obj["files"] as? JsonArray)?.mapNotNull { el ->
+            val fileObj = el as? JsonObject ?: return@mapNotNull null
+            val fileName = fileObj["name"].asStringOrNull() ?: return@mapNotNull null
+            val fileUrl = fileObj["url"].asStringOrNull() ?: return@mapNotNull null
             if (!isSafeRelativeUrl(fileUrl)) {
                 throw IllegalArgumentException("Unsafe or non-relative file url in module metadata: '$fileUrl'")
             }
             ModuleFile(name = fileName, url = fileUrl)
         }.orEmpty()
 
-        val dependencies = obj["dependencies"]?.jsonArray?.mapNotNull { el ->
-            parseDependency(el.jsonObject)
+        val dependencies = (obj["dependencies"] as? JsonArray)?.mapNotNull { el ->
+            (el as? JsonObject)?.let(::parseDependency)
         }.orEmpty()
 
-        val constraints = obj["dependencyConstraints"]?.jsonArray?.mapNotNull { el ->
-            parseConstraint(el.jsonObject)
+        val constraints = (obj["dependencyConstraints"] as? JsonArray)?.mapNotNull { el ->
+            (el as? JsonObject)?.let(::parseConstraint)
         }.orEmpty()
 
         if (availableAt != null && (files.isNotEmpty() || constraints.isNotEmpty())) {
@@ -151,28 +153,27 @@ object ModuleMetadataParser {
     }
 
     private fun parseDependency(obj: JsonObject): ModuleDependency? {
-        val group = obj["group"]?.jsonPrimitive?.content ?: return null
-        val module = obj["module"]?.jsonPrimitive?.content ?: return null
-        val version = obj["version"]?.jsonObject?.let(::parseVersionConstraint)
-        val excludes = obj["excludes"]?.jsonArray?.map { el ->
-            val exObj = el.jsonObject
+        val group = obj["group"].asStringOrNull() ?: return null
+        val module = obj["module"].asStringOrNull() ?: return null
+        val version = (obj["version"] as? JsonObject)?.let(::parseVersionConstraint)
+        val excludes = (obj["excludes"] as? JsonArray)?.mapNotNull { el ->
+            val exObj = el as? JsonObject ?: return@mapNotNull null
             ModuleExclude(
-                group = exObj["group"]?.jsonPrimitive?.content ?: "*",
-                module = exObj["module"]?.jsonPrimitive?.content ?: "*"
+                group = exObj["group"].asStringOrNull() ?: "*",
+                module = exObj["module"].asStringOrNull() ?: "*"
             )
         }.orEmpty()
-        val attributes = obj["attributes"]?.jsonObject?.let(::parseAttributes).orEmpty()
-        val selector = obj["thirdPartyCompatibility"]
-            ?.jsonObject
+        val attributes = (obj["attributes"] as? JsonObject)?.let(::parseAttributes).orEmpty()
+        val selector = (obj["thirdPartyCompatibility"] as? JsonObject)
             ?.get("artifactSelector")
-            ?.jsonObject
+            ?.let { it as? JsonObject }
             ?.let { sel ->
-                val type = sel["type"]?.jsonPrimitive?.content
+                val type = sel["type"].asStringOrNull()
                 ArtifactSelector(
-                    name = sel["name"]?.jsonPrimitive?.content,
+                    name = sel["name"].asStringOrNull(),
                     type = type,
-                    extension = sel["extension"]?.jsonPrimitive?.content ?: type,
-                    classifier = sel["classifier"]?.jsonPrimitive?.content
+                    extension = sel["extension"].asStringOrNull() ?: type,
+                    classifier = sel["classifier"].asStringOrNull()
                 )
             }
         return ModuleDependency(
@@ -186,10 +187,10 @@ object ModuleMetadataParser {
     }
 
     private fun parseConstraint(obj: JsonObject): ModuleDependencyConstraint? {
-        val group = obj["group"]?.jsonPrimitive?.content ?: return null
-        val module = obj["module"]?.jsonPrimitive?.content ?: return null
-        val version = obj["version"]?.jsonObject?.let(::parseVersionConstraint)
-        val attributes = obj["attributes"]?.jsonObject?.let(::parseAttributes).orEmpty()
+        val group = obj["group"].asStringOrNull() ?: return null
+        val module = obj["module"].asStringOrNull() ?: return null
+        val version = (obj["version"] as? JsonObject)?.let(::parseVersionConstraint)
+        val attributes = (obj["attributes"] as? JsonObject)?.let(::parseAttributes).orEmpty()
         return ModuleDependencyConstraint(
             group = group,
             module = module,
@@ -200,10 +201,10 @@ object ModuleMetadataParser {
 
     private fun parseVersionConstraint(obj: JsonObject): ModuleVersionConstraint =
         ModuleVersionConstraint(
-            requires = obj["requires"]?.jsonPrimitive?.content,
-            prefers = obj["prefers"]?.jsonPrimitive?.content,
-            strictly = obj["strictly"]?.jsonPrimitive?.content,
-            rejects = obj["rejects"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+            requires = obj["requires"].asStringOrNull(),
+            prefers = obj["prefers"].asStringOrNull(),
+            strictly = obj["strictly"].asStringOrNull(),
+            rejects = (obj["rejects"] as? JsonArray)?.mapNotNull { it.asStringOrNull() }.orEmpty()
         )
 
     private fun parseAttributes(obj: JsonObject): Map<String, Any> {
@@ -215,21 +216,37 @@ object ModuleMetadataParser {
     }
 
     private fun extractAttributeValue(element: JsonElement): Any? {
+        if (element is JsonNull) return null
         if (element is JsonPrimitive) {
             if (element.isString) return element.content
             element.booleanOrNull?.let { return it }
             element.intOrNull?.let { return it }
-            return element.content
+            return element.contentOrNull
         }
-        if (element is JsonArray) return null
         return null
+    }
+
+    private fun isSafeCoordSegment(value: String): Boolean =
+        value.isNotBlank() && value != "." && value != ".." &&
+            !value.contains('/') && !value.contains('\\') && !value.contains('\u0000')
+
+    private fun isSafeRedirectUrl(url: String): Boolean {
+        if (url.isBlank() || url.startsWith('/') || url.contains('\\')) return false
+        if (url.any { it.code < 0x20 }) return false
+        if (url.contains("://") || SCHEME_REGEX.containsMatchIn(url)) return false
+        return true
     }
 
     fun isSafeRelativeUrl(url: String): Boolean {
         if (url.isBlank()) return false
         if (url.startsWith('/') || url.contains('\\')) return false
-        if (url.contains("://") || Regex("^[a-zA-Z]+:").containsMatchIn(url)) return false
+        if (url.any { it.code < 0x20 }) return false
+        val lower = url.lowercase()
+        if (lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")) return false
+        if (url.contains("://") || SCHEME_REGEX.containsMatchIn(url)) return false
         if (url.split('/').any { it == ".." }) return false
         return true
     }
+
+    private val SCHEME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
 }

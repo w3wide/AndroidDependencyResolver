@@ -66,7 +66,8 @@ class VariantSelector(
             return null
         }
 
-        if (variant.availableAt == null && variant.files.isNotEmpty()) {
+        if (variant.availableAt == null) {
+            if (variant.files.isEmpty()) return null
             val hasBinary = variant.files.any { file ->
                 val ext = file.name.substringAfterLast('.', "").lowercase()
                 ext in acceptedExtensions

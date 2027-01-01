@@ -17,6 +17,7 @@ data class MavenMetadata(
     fun resolveSnapshotVersion(baseSnapshotVersion: String): String? {
         val ts = snapshotTimestamp ?: return null
         val build = snapshotBuildNumber ?: return null
+        if (!isSafeToken(ts) || !isSafeToken(build)) return null
         val base = if (baseSnapshotVersion.endsWith("-SNAPSHOT", ignoreCase = true)) {
             baseSnapshotVersion.dropLast(9)
         } else {
@@ -24,6 +25,10 @@ data class MavenMetadata(
         }
         return "$base-$ts-$build"
     }
+
+    private fun isSafeToken(value: String): Boolean =
+        value.isNotBlank() && value != "." && value != ".." &&
+            !value.contains('/') && !value.contains('\\') && !value.contains('\u0000')
 }
 
 object MavenMetadataParser {
@@ -62,7 +67,11 @@ object MavenMetadataParser {
         private var snapshotBuildNumber: String? = null
 
         override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
-            path.addLast(qName.orEmpty())
+            val tag = qName.orEmpty()
+            path.addLast(tag)
+            if (path.size == 1 && tag != "metadata") {
+                throw IllegalArgumentException("Unexpected maven-metadata root element '<$tag>'; expected <metadata>")
+            }
             textBuf.setLength(0)
         }
 

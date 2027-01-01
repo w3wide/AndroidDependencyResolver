@@ -160,8 +160,22 @@ object PomModelMerger {
             val v = substituteProperties(dep.version, properties)
             val s = substituteProperties(dep.scope, properties)
             val t = substituteProperties(dep.type, properties)
-            val c = substituteProperties(dep.classifier, properties)
-            val resolved = dep.copy(groupId = g, artifactId = a, version = v, scope = s, type = t, classifier = c)
+            val c = substituteProperties(dep.classifier, properties) ?: implicitClassifier(t)
+            val resolvedExclusions = dep.exclusions.map {
+                PomExclusion(
+                    groupId = substituteProperties(it.groupId, properties) ?: it.groupId,
+                    artifactId = substituteProperties(it.artifactId, properties) ?: it.artifactId
+                )
+            }
+            val resolved = dep.copy(
+                groupId = g,
+                artifactId = a,
+                version = v,
+                scope = s,
+                type = t,
+                classifier = c,
+                exclusions = resolvedExclusions
+            )
             if (s.equals("import", ignoreCase = true) && t.equals("pom", ignoreCase = true)) {
                 continue
             }
@@ -176,8 +190,7 @@ object PomModelMerger {
         dependencyManagement: Map<String, PomDependency>,
         properties: Map<String, String>
     ): List<NormalizedDependency> {
-        val result = mutableListOf<NormalizedDependency>()
-        val seen = linkedSetOf<String>()
+        val resultByKey = linkedMapOf<String, NormalizedDependency>()
 
         for (dep in rawDeps) {
             val g = substituteProperties(dep.groupId, properties) ?: continue
@@ -215,24 +228,37 @@ object PomModelMerger {
 
             val normalizedExt = normalizePackagingToExtension(t)
             val dedupKey = "$g:$a:$normalizedExt:${c.orEmpty()}"
-            if (seen.add(dedupKey)) {
-                val ext = if (t != null) normalizedExt else null
-                result.add(
-                    NormalizedDependency(
-                        coordinate = Coordinate(
-                            groupId = g,
-                            artifactId = a,
-                            version = v,
-                            classifier = c,
-                            extension = ext
-                        ),
-                        scope = scope,
-                        optional = dep.optional,
-                        exclusions = effectiveExclusions
-                    )
-                )
+            val ext = if (t != null) normalizedExt else null
+            val candidate = NormalizedDependency(
+                coordinate = Coordinate(
+                    groupId = g,
+                    artifactId = a,
+                    version = v,
+                    classifier = c,
+                    extension = ext
+                ),
+                scope = scope,
+                optional = dep.optional,
+                exclusions = effectiveExclusions
+            )
+            val existing = resultByKey[dedupKey]
+            if (existing == null || isStrongerDependency(candidate, existing)) {
+                resultByKey[dedupKey] = candidate
             }
         }
-        return result
+        return resultByKey.values.toList()
+    }
+
+    private fun isStrongerDependency(candidate: NormalizedDependency, existing: NormalizedDependency): Boolean {
+        if (existing.optional && !candidate.optional) return true
+        if (!existing.optional && candidate.optional) return false
+        return scopePriority(candidate.scope) > scopePriority(existing.scope)
+    }
+
+    private fun scopePriority(scope: String): Int = when (scope) {
+        "compile" -> 3
+        "runtime" -> 2
+        "provided" -> 1
+        else -> 0
     }
 }
