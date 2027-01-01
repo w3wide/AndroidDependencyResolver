@@ -74,17 +74,19 @@ internal class DependencyGraphResolver(
     ): ResolutionResult {
         val startMs = System.currentTimeMillis()
         val rootCoord = resolveDynamicVersion(rootInput)
-        val queue = ArrayDeque<Pair<Coordinate, Set<Exclusion>>>()
+        val queue = ArrayDeque<Triple<Coordinate, Set<Exclusion>, Coordinate?>>()
         val queuedVersions = mutableMapOf<ArtifactKey, String>()
+        val queuedExclusions = mutableMapOf<ArtifactKey, Set<Exclusion>>()
         val rootExclusions = globalExclusions.toSet()
 
-        queue.add(rootCoord to rootExclusions)
+        queue.add(Triple(rootCoord, rootExclusions, null))
         queuedVersions[rootCoord.artifactKey] = rootCoord.version
+        queuedExclusions[rootCoord.artifactKey] = rootExclusions
 
         var isRootStep = true
         var effectiveRootKey = rootCoord.artifactKey
         while (queue.isNotEmpty()) {
-            val batch = mutableListOf<Pair<Coordinate, Set<Exclusion>>>()
+            val batch = mutableListOf<Triple<Coordinate, Set<Exclusion>, Coordinate?>>()
             while (queue.isNotEmpty()) {
                 batch.add(queue.removeFirst())
             }
@@ -93,10 +95,10 @@ internal class DependencyGraphResolver(
             isRootStep = false
 
             val levelResults = coroutineScope {
-                batch.map { (coord, exclusions) ->
+                batch.map { (coord, exclusions, requestedBy) ->
                     async {
                         semaphore.withPermit {
-                            processCoordinate(coord, exclusions, isRoot = stepIsRoot)
+                            processCoordinate(coord, exclusions, isRoot = stepIsRoot, requestedBy = requestedBy)
                         }
                     }
                 }.awaitAll()
@@ -111,6 +113,10 @@ internal class DependencyGraphResolver(
             for ((node, exclusions) in levelResults) {
                 if (node == null || skipTransitive) continue
                 val ownerKey = node.artifact.coordinate.artifactKey
+                val winningNode = resolvedNodes[ownerKey]
+                if (winningNode != null && MavenVersion.compareAndroidFirst(node.version, winningNode.version) < 0) {
+                    continue
+                }
                 val edges = linkedSetOf<ArtifactKey>()
                 for (dep in node.dependencies) {
                     if (dep.optional || dep.scope in SKIPPED_SCOPES) continue
@@ -126,28 +132,28 @@ internal class DependencyGraphResolver(
 
                     edges.add(resolvedDepCoord.artifactKey)
 
+                    val mergedExclusions = exclusions + dep.exclusions
                     val existingVersion = queuedVersions[resolvedDepCoord.artifactKey]
                     if (existingVersion != null) {
-                        if (MavenVersion.compareAndroidFirst(resolvedDepCoord.version, existingVersion) > 0) {
-                            conflicts.add(
-                                VersionConflict(
-                                    module = resolvedDepCoord.artifactKey,
-                                    previousVersion = existingVersion,
-                                    winningVersion = resolvedDepCoord.version,
-                                    reason = ConflictReason.HIGHER_VERSION,
-                                    requestedBy = node.artifact.coordinate
-                                )
-                            )
+                        val cmp = MavenVersion.compareAndroidFirst(resolvedDepCoord.version, existingVersion)
+                        if (cmp > 0) {
                             queuedVersions[resolvedDepCoord.artifactKey] = resolvedDepCoord.version
-                            val mergedExclusions = exclusions + dep.exclusions
-                            queue.add(resolvedDepCoord to mergedExclusions)
+                            queuedExclusions[resolvedDepCoord.artifactKey] = mergedExclusions
+                            queue.add(Triple(resolvedDepCoord, mergedExclusions, node.artifact.coordinate))
+                        } else if (cmp == 0) {
+                            val prevExclusions = queuedExclusions[resolvedDepCoord.artifactKey].orEmpty()
+                            val intersected = prevExclusions intersect mergedExclusions
+                            if (intersected.size < prevExclusions.size) {
+                                queuedExclusions[resolvedDepCoord.artifactKey] = intersected
+                                queue.add(Triple(resolvedDepCoord, intersected, node.artifact.coordinate))
+                            }
                         }
                         continue
                     }
 
                     queuedVersions[resolvedDepCoord.artifactKey] = resolvedDepCoord.version
-                    val mergedExclusions = exclusions + dep.exclusions
-                    queue.add(resolvedDepCoord to mergedExclusions)
+                    queuedExclusions[resolvedDepCoord.artifactKey] = mergedExclusions
+                    queue.add(Triple(resolvedDepCoord, mergedExclusions, node.artifact.coordinate))
                 }
                 nodeEdges[ownerKey] = edges
             }
@@ -217,7 +223,8 @@ internal class DependencyGraphResolver(
         exclusions: Set<Exclusion>,
         isRoot: Boolean,
         redirectDepth: Int = 0,
-        preferredRepo: MavenRepository? = null
+        preferredRepo: MavenRepository? = null,
+        requestedBy: Coordinate? = null
     ): Pair<ResolvedNode?, Set<Exclusion>> {
         if (redirectDepth > 5) {
             warn(coord, "Too many redirects/relocations while resolving $coord")
@@ -246,8 +253,27 @@ internal class DependencyGraphResolver(
             MetadataSource.MAVEN_POM -> handlePomMetadata(coord, lookup, isRoot, exclusions, redirectDepth)
         } ?: return null to exclusions
 
+        var replacedVersion: String? = null
         resolvedNodes.compute(node.artifact.coordinate.artifactKey) { _, prev ->
-            if (prev == null || MavenVersion.compareAndroidFirst(node.version, prev.version) > 0) node else prev
+            if (prev == null) {
+                node
+            } else if (MavenVersion.compareAndroidFirst(node.version, prev.version) > 0) {
+                replacedVersion = prev.version
+                node
+            } else {
+                prev
+            }
+        }
+        if (replacedVersion != null) {
+            conflicts.add(
+                VersionConflict(
+                    module = node.artifact.coordinate.artifactKey,
+                    previousVersion = replacedVersion!!,
+                    winningVersion = node.version,
+                    reason = ConflictReason.HIGHER_VERSION,
+                    requestedBy = requestedBy ?: coord
+                )
+            )
         }
         if (coord.artifactKey != node.artifact.coordinate.artifactKey) {
             resolvedNodes.remove(coord.artifactKey)
@@ -278,9 +304,19 @@ internal class DependencyGraphResolver(
             ranked
         }
         for (repo in repos) {
-            val fileVersion = resolveSnapshotFileVersion(repo, coord)
+            val fileVersion = try {
+                resolveSnapshotFileVersion(repo, coord)
+            } catch (e: ResolutionError.Network) {
+                attempts["${repo.name}:snapshot-metadata"] = e.statusCode ?: 0
+                continue
+            }
             val modulePath = coord.metadataPath("module", resolvedVersion = fileVersion)
-            val moduleRes = fetcher.fetchText(repo, modulePath, isDynamic = coord.isSnapshot)
+            val moduleRes = try {
+                fetcher.fetchText(repo, modulePath, isDynamic = coord.isSnapshot)
+            } catch (e: ResolutionError.Network) {
+                attempts["${repo.name}:module"] = e.statusCode ?: 0
+                null
+            }
             if (moduleRes is FetchResult.Found) {
                 return MetadataLookup(repo, MetadataSource.GRADLE_MODULE, moduleRes.value, moduleRes.url)
             }
@@ -289,7 +325,12 @@ internal class DependencyGraphResolver(
             }
 
             val pomPath = coord.metadataPath("pom", resolvedVersion = fileVersion)
-            val pomRes = fetcher.fetchText(repo, pomPath, isDynamic = coord.isSnapshot)
+            val pomRes = try {
+                fetcher.fetchText(repo, pomPath, isDynamic = coord.isSnapshot)
+            } catch (e: ResolutionError.Network) {
+                attempts["${repo.name}:pom"] = e.statusCode ?: 0
+                null
+            }
             if (pomRes is FetchResult.Found) {
                 return MetadataLookup(repo, MetadataSource.MAVEN_POM, pomRes.value, pomRes.url)
             }
@@ -318,7 +359,12 @@ internal class DependencyGraphResolver(
 
         val variant = variantSelector.selectBestVariant(metadata)
         if (variant == null) {
-            val pomRes = fetcher.fetchText(lookup.repository, coord.metadataPath("pom"), isDynamic = coord.isSnapshot)
+            val fallbackVersion = resolveSnapshotFileVersion(lookup.repository, coord)
+            val pomRes = fetcher.fetchText(
+                lookup.repository,
+                coord.metadataPath("pom", resolvedVersion = fallbackVersion),
+                isDynamic = coord.isSnapshot
+            )
             if (pomRes is FetchResult.Found) {
                 return handlePomMetadata(
                     coord,
@@ -378,23 +424,36 @@ internal class DependencyGraphResolver(
             recordPlatformConstraint(ModuleKey(constraint.group, constraint.module), cv, coord)
         }
 
+        for (dep in variant.dependencies) {
+            val category = dep.attributes["org.gradle.category"] as? String
+            if (category == "platform" || category == "enforced-platform") {
+                val depVersion = dep.version?.preferredVersion()
+                    ?: variant.dependencyConstraints
+                        .firstOrNull { it.group == dep.group && it.module == dep.module }
+                        ?.version?.preferredVersion()
+                    ?: moduleConstraints[ModuleKey(dep.group, dep.module)]
+                if (depVersion != null) {
+                    importModulePlatformConstraints(Coordinate(dep.group, dep.module, depVersion), lookup.repository)
+                }
+            }
+        }
+
         val deps = variant.dependencies.mapNotNull { dep ->
             val category = dep.attributes["org.gradle.category"] as? String
+            if (category == "platform" || category == "enforced-platform") {
+                return@mapNotNull null
+            }
+
             val depVersion = dep.version?.preferredVersion()
                 ?: variant.dependencyConstraints
                     .firstOrNull { it.group == dep.group && it.module == dep.module }
                     ?.version?.preferredVersion()
                 ?: moduleConstraints[ModuleKey(dep.group, dep.module)]
 
-            if (category == "platform" || category == "enforced-platform") {
-                if (depVersion != null) {
-                    val bomCoord = Coordinate(dep.group, dep.module, depVersion)
-                    importModulePlatformConstraints(bomCoord, lookup.repository)
-                }
+            val version = depVersion ?: run {
+                warn(coord, "Skipping versionless dependency '${dep.group}:${dep.module}' with no matching constraint")
                 return@mapNotNull null
             }
-
-            val version = depVersion ?: return@mapNotNull null
 
             val selector = dep.artifactSelector
             NormalizedDependency(
@@ -418,7 +477,8 @@ internal class DependencyGraphResolver(
             metadataSource = MetadataSource.GRADLE_MODULE,
             downloadUrl = lookup.repository.urlFor(relativeDownloadPath),
             classifier = coord.classifier,
-            isRoot = isRoot
+            isRoot = isRoot,
+            relativePath = relativeDownloadPath
         )
         listener?.onEvent(ResolutionEvent.VariantSelected(coord, variant.name, coord))
         return ResolvedNode(artifact, deps, coord.version)
@@ -440,17 +500,28 @@ internal class DependencyGraphResolver(
         }
 
         effective.relocation?.let { relocated ->
-            if (relocated != coord) {
+            val isSameGav = relocated.groupId == coord.groupId &&
+                relocated.artifactId == coord.artifactId &&
+                relocated.version == coord.version
+            if (!isSameGav) {
+                val relocatedCoord = relocated.copy(
+                    classifier = relocated.classifier ?: coord.classifier,
+                    extension = relocated.extension ?: coord.extension
+                )
                 conflicts.add(
                     VersionConflict(
-                        module = relocated.artifactKey,
+                        module = relocatedCoord.artifactKey,
                         previousVersion = coord.version,
-                        winningVersion = relocated.version,
+                        winningVersion = relocatedCoord.version,
                         reason = ConflictReason.RELOCATION,
                         requestedBy = coord
                     )
                 )
-                return processCoordinate(relocated, exclusions, isRoot, redirectDepth + 1).first
+                val targetNode = processCoordinate(relocatedCoord, exclusions, isRoot, redirectDepth + 1).first
+                if (targetNode != null && coord.artifactKey != targetNode.artifact.coordinate.artifactKey) {
+                    nodeEdges[coord.artifactKey] = setOf(targetNode.artifact.coordinate.artifactKey)
+                }
+                return targetNode
             }
         }
 
@@ -464,7 +535,8 @@ internal class DependencyGraphResolver(
             metadataSource = MetadataSource.MAVEN_POM,
             downloadUrl = lookup.repository.urlFor(relativeDownloadPath),
             classifier = coord.classifier,
-            isRoot = isRoot
+            isRoot = isRoot,
+            relativePath = relativeDownloadPath
         )
         return ResolvedNode(artifact, effective.dependencies, coord.version)
     }
@@ -602,8 +674,9 @@ internal class DependencyGraphResolver(
         preferredRepo: MavenRepository
     ): Triple<MavenRepository, String, String>? {
         val ordered = (listOf(preferredRepo) + router.rank(coord)).distinctBy { it.normalizedUrl }
-        val path = coord.metadataPath("pom")
         for (repo in ordered) {
+            val fileVersion = resolveSnapshotFileVersion(repo, coord)
+            val path = coord.metadataPath("pom", resolvedVersion = fileVersion)
             val res = fetcher.fetchText(repo, path, isDynamic = coord.isSnapshot)
             if (res is FetchResult.Found) {
                 return Triple(repo, res.value, res.url)
@@ -617,9 +690,20 @@ internal class DependencyGraphResolver(
         val repos = router.rank(coord)
         val attempts = linkedMapOf<String, Int>()
         for (repo in repos) {
-            val res = fetcher.fetchText(repo, coord.mavenMetadataPath(), isDynamic = true)
+            val res = try {
+                fetcher.fetchText(repo, coord.mavenMetadataPath(), isDynamic = true)
+            } catch (e: ResolutionError.Network) {
+                attempts[repo.name] = e.statusCode ?: 0
+                continue
+            }
             if (res is FetchResult.Found) {
-                val metadata = MavenMetadataParser.parse(res.value)
+                val metadata = try {
+                    MavenMetadataParser.parse(res.value)
+                } catch (e: Exception) {
+                    warn(coord, "Malformed maven-metadata.xml from ${res.url}: ${e.message}", e)
+                    attempts[repo.name] = 200
+                    continue
+                }
                 val candidates = buildList {
                     addAll(metadata.versions)
                     metadata.release?.let { if (it !in this) add(it) }
@@ -659,6 +743,9 @@ internal class DependencyGraphResolver(
             val g = managed.groupId ?: continue
             val a = managed.artifactId ?: continue
             val v = managed.version?.takeIf { it.isNotBlank() } ?: continue
+            val scope = managed.scope?.lowercase()
+            if (scope != null && scope in SKIPPED_SCOPES) continue
+            if (!managed.classifier.isNullOrBlank()) continue
             recordPlatformConstraint(ModuleKey(g, a), v, bomCoord)
         }
     }
@@ -705,8 +792,13 @@ internal class DependencyGraphResolver(
                 if (!artifact.isBinary) return@async artifact
                 semaphore.withPermit {
                     listener?.onEvent(ResolutionEvent.DownloadStarted(artifact))
-                    val relativePath = artifact.downloadUrl.removePrefix(artifact.repository.normalizedUrl).trimStart('/')
-                    val outFile = File(outputDir, "${artifact.coordinate.groupId}-${artifact.fileName}")
+                    val relativePath = artifact.relativePath
+                        ?: artifact.downloadUrl.removePrefix(artifact.repository.normalizedUrl).trimStart('/')
+                    val baseDir = outputDir.canonicalFile
+                    val outFile = File(baseDir, "${artifact.coordinate.groupId}-${artifact.fileName}").canonicalFile
+                    if (!outFile.toPath().startsWith(baseDir.toPath())) {
+                        throw SecurityException("Path traversal blocked in output path: ${outFile.path}")
+                    }
                     val res = fetcher.downloadFile(
                         artifact.repository,
                         relativePath,

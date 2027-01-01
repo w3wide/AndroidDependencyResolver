@@ -2,6 +2,7 @@ package com.w3wide.resolver
 
 import com.w3wide.resolver.model.ArtifactKey
 import com.w3wide.resolver.model.ConflictReason
+import com.w3wide.resolver.model.Coordinate
 import com.w3wide.resolver.model.ResolutionError
 import com.w3wide.resolver.model.ResolutionEvent
 import com.w3wide.resolver.model.ResolutionListener
@@ -206,6 +207,16 @@ class DependencyGraphResolverEdgeTest {
             server.shutdown()
             cacheDir.deleteRecursively()
             outDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `rejects path traversal in coordinate segments`() {
+        assertFailsWith<ResolutionError.InvalidCoordinate> {
+            Coordinate.parse("../../../tmp:evil:1.0")
+        }
+        assertFailsWith<ResolutionError.InvalidCoordinate> {
+            Coordinate.parse("com.example:..:1.0")
         }
     }
 
