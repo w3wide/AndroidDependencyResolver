@@ -5,7 +5,9 @@ import com.w3wide.resolver.metadata.VariantSelector
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class ModuleMetadataAndVariantTest {
     private val selector = VariantSelector(targetJvmVersion = 17, preferRuntime = true)
@@ -123,5 +125,9 @@ class ModuleMetadataAndVariantTest {
         assertFailsWith<IllegalArgumentException> {
             ModuleMetadataParser.parse(traversalJson)
         }
+        assertTrue(ModuleMetadataParser.isSafeRelativeUrl("../33.7.1-jre/guava-33.7.1-jre.jar"))
+        assertFalse(ModuleMetadataParser.isSafeRelativeUrl("../../evil.jar"))
+        assertFalse(ModuleMetadataParser.isSafeRelativeUrl("a/../../../evil.jar"))
+        assertFalse(ModuleMetadataParser.isSafeRelativeUrl("../"))
     }
 }

@@ -253,8 +253,19 @@ object ModuleMetadataParser {
         val lower = url.lowercase()
         if (lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")) return false
         if (url.contains("://") || SCHEME_REGEX.containsMatchIn(url)) return false
-        if (url.split('/').any { it == ".." }) return false
-        return true
+        // Allow at most one parent step so sibling-version references like '../33.7.1-jre/guava-33.7.1-jre.jar'
+        // stay within the artifact's own groupId/artifactId directory while blocking directory escapes.
+        var depth = 0
+        for (segment in url.split('/')) {
+            if (segment.isEmpty() || segment == ".") continue
+            if (segment == "..") {
+                depth--
+                if (depth < -1) return false
+            } else {
+                depth++
+            }
+        }
+        return depth >= 0
     }
 
     private val SCHEME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
