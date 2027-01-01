@@ -1,5 +1,6 @@
 package com.w3wide.resolver.resolve
 
+import com.w3wide.resolver.http.ArtifactCache
 import com.w3wide.resolver.http.FetchResult
 import com.w3wide.resolver.http.HttpFetcher
 import com.w3wide.resolver.metadata.EffectivePom
@@ -137,9 +138,15 @@ internal class DependencyGraphResolver(
                     if (existingVersion != null) {
                         val cmp = MavenVersion.compareAndroidFirst(resolvedDepCoord.version, existingVersion)
                         if (cmp > 0) {
+                            val prevExclusions = queuedExclusions[resolvedDepCoord.artifactKey]
+                            val nextExclusions = if (prevExclusions != null) {
+                                prevExclusions intersect mergedExclusions
+                            } else {
+                                mergedExclusions
+                            }
                             queuedVersions[resolvedDepCoord.artifactKey] = resolvedDepCoord.version
-                            queuedExclusions[resolvedDepCoord.artifactKey] = mergedExclusions
-                            queue.add(Triple(resolvedDepCoord, mergedExclusions, node.artifact.coordinate))
+                            queuedExclusions[resolvedDepCoord.artifactKey] = nextExclusions
+                            queue.add(Triple(resolvedDepCoord, nextExclusions, node.artifact.coordinate))
                         } else if (cmp == 0) {
                             val prevExclusions = queuedExclusions[resolvedDepCoord.artifactKey].orEmpty()
                             val intersected = prevExclusions intersect mergedExclusions
@@ -155,7 +162,7 @@ internal class DependencyGraphResolver(
                     queuedExclusions[resolvedDepCoord.artifactKey] = mergedExclusions
                     queue.add(Triple(resolvedDepCoord, mergedExclusions, node.artifact.coordinate))
                 }
-                nodeEdges[ownerKey] = edges
+                nodeEdges.merge(ownerKey, edges) { old, new -> old + new }
             }
         }
 
@@ -392,10 +399,13 @@ internal class DependencyGraphResolver(
                 exclusions,
                 isRoot,
                 redirectDepth + 1,
-                preferredRepo = lookup.repository
+                preferredRepo = lookup.repository,
+                requestedBy = coord
             ).first
-            if (targetNode != null && coord.artifactKey != targetNode.artifact.coordinate.artifactKey) {
-                nodeEdges[coord.artifactKey] = setOf(targetNode.artifact.coordinate.artifactKey)
+            if (targetNode != null && targetNode.artifact.coordinate != coord) {
+                if (coord.artifactKey != targetNode.artifact.coordinate.artifactKey) {
+                    nodeEdges.merge(coord.artifactKey, setOf(targetNode.artifact.coordinate.artifactKey)) { old, new -> old + new }
+                }
                 conflicts.add(
                     VersionConflict(
                         module = targetNode.artifact.coordinate.artifactKey,
@@ -416,7 +426,8 @@ internal class DependencyGraphResolver(
         val relativeDownloadPath = if (file != null) {
             "${coord.groupPath}/${coord.artifactId}/${coord.version}/${file.url}"
         } else {
-            coord.artifactPath(ext = ext)
+            val fileVersion = resolveSnapshotFileVersion(lookup.repository, coord)
+            coord.artifactPath(ext = ext, resolvedVersion = fileVersion)
         }
 
         for (constraint in variant.dependencyConstraints) {
@@ -517,9 +528,15 @@ internal class DependencyGraphResolver(
                         requestedBy = coord
                     )
                 )
-                val targetNode = processCoordinate(relocatedCoord, exclusions, isRoot, redirectDepth + 1).first
+                val targetNode = processCoordinate(
+                    relocatedCoord,
+                    exclusions,
+                    isRoot,
+                    redirectDepth + 1,
+                    requestedBy = coord
+                ).first
                 if (targetNode != null && coord.artifactKey != targetNode.artifact.coordinate.artifactKey) {
-                    nodeEdges[coord.artifactKey] = setOf(targetNode.artifact.coordinate.artifactKey)
+                    nodeEdges.merge(coord.artifactKey, setOf(targetNode.artifact.coordinate.artifactKey)) { old, new -> old + new }
                 }
                 return targetNode
             }
@@ -796,7 +813,7 @@ internal class DependencyGraphResolver(
                         ?: artifact.downloadUrl.removePrefix(artifact.repository.normalizedUrl).trimStart('/')
                     val baseDir = outputDir.canonicalFile
                     val outFile = File(baseDir, "${artifact.coordinate.groupId}-${artifact.fileName}").canonicalFile
-                    if (!outFile.toPath().startsWith(baseDir.toPath())) {
+                    if (!ArtifactCache.isInsideDirectory(outFile, baseDir)) {
                         throw SecurityException("Path traversal blocked in output path: ${outFile.path}")
                     }
                     val res = fetcher.downloadFile(

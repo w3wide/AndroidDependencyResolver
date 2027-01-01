@@ -37,9 +37,9 @@ class MavenVersion(val raw: String) : Comparable<MavenVersion> {
         other is MavenVersion && compareTo(other) == 0
 
     override fun hashCode(): Int {
-        val trimmed = parts.dropLastWhile { it is Part.Numeric && it.value == 0L }
+        val canonical = canonicalParts(parts)
         var result = 1
-        for (part in trimmed) {
+        for (part in canonical) {
             val partHash = when (part) {
                 is Part.Numeric -> part.value.hashCode()
                 is Part.Text -> {
@@ -90,20 +90,42 @@ class MavenVersion(val raw: String) : Comparable<MavenVersion> {
             return if (cmp != 0) cmp else rankA.compareTo(rankB)
         }
 
-        private fun compareInternal(a: MavenVersion, b: MavenVersion): Int {
-            var ai = 0
-            var bi = 0
-            while (ai < a.parts.size && bi < b.parts.size) {
-                val cmp = compareParts(a.parts[ai], b.parts[bi])
-                if (cmp != 0) return cmp
-                ai++
-                bi++
+        private fun canonicalParts(rawParts: List<Part>): List<Part> {
+            val out = mutableListOf<Part>()
+            for (part in rawParts) {
+                if (part is Part.Text) {
+                    while (out.isNotEmpty() && out.last() == Part.Numeric(0L)) {
+                        out.removeAt(out.lastIndex)
+                    }
+                }
+                out.add(part)
             }
-            while (ai < a.parts.size && a.parts[ai] == Part.Numeric(0L)) ai++
-            while (bi < b.parts.size && b.parts[bi] == Part.Numeric(0L)) bi++
+            while (out.isNotEmpty()) {
+                val last = out.last()
+                val isZero = last is Part.Numeric && last.value == 0L
+                val isNeutralFinal = last is Part.Text &&
+                    SPECIAL_MEANINGS[last.value.lowercase(Locale.US)] == 2
+                if (isZero || isNeutralFinal) {
+                    out.removeAt(out.lastIndex)
+                } else {
+                    break
+                }
+            }
+            return out
+        }
+
+        private fun compareInternal(a: MavenVersion, b: MavenVersion): Int {
+            val aParts = canonicalParts(a.parts)
+            val bParts = canonicalParts(b.parts)
+            var i = 0
+            while (i < aParts.size && i < bParts.size) {
+                val cmp = compareParts(aParts[i], bParts[i])
+                if (cmp != 0) return cmp
+                i++
+            }
             return when {
-                ai < a.parts.size -> trailingSign(a.parts[ai])
-                bi < b.parts.size -> -trailingSign(b.parts[bi])
+                i < aParts.size -> trailingSign(aParts[i])
+                i < bParts.size -> -trailingSign(bParts[i])
                 else -> 0
             }
         }
@@ -197,7 +219,13 @@ object VersionRangeSelector {
         if (trimmed.endsWith("+")) {
             val prefix = trimmed.dropLast(1)
             return available
-                .filter { prefix.isEmpty() || it.startsWith(prefix) }
+                .filter { candidate ->
+                    prefix.isEmpty() ||
+                        (prefix.endsWith(".") && candidate.startsWith(prefix)) ||
+                        candidate == prefix ||
+                        candidate.startsWith("$prefix.") ||
+                        candidate.startsWith("$prefix-")
+                }
                 .maxWithOrNull { a, b -> MavenVersion.compareAndroidFirst(a, b) }
         }
         if ((trimmed.startsWith("[") || trimmed.startsWith("(")) &&

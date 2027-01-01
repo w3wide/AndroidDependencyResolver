@@ -28,6 +28,7 @@ class MavenVersionTest {
         val versions = listOf("1.0.0", "1.5.0", "2.0.0-alpha1", "2.0.0")
         assertEquals("1.5.0", VersionRangeSelector.selectBest("[1.0.0,2.0.0)", versions))
         assertEquals("1.5.0", VersionRangeSelector.selectBest("1.+", versions))
+        assertEquals("1.2.0", VersionRangeSelector.selectBest("1.2+", listOf("1.2.0", "1.20.0")))
     }
 
     @Test
