@@ -375,7 +375,7 @@ internal class DependencyGraphResolver(
 
         for (constraint in variant.dependencyConstraints) {
             val cv = constraint.version?.preferredVersion() ?: continue
-            moduleConstraints.putIfAbsent(ModuleKey(constraint.group, constraint.module), cv)
+            recordPlatformConstraint(ModuleKey(constraint.group, constraint.module), cv, coord)
         }
 
         val deps = variant.dependencies.mapNotNull { dep ->
@@ -659,7 +659,40 @@ internal class DependencyGraphResolver(
             val g = managed.groupId ?: continue
             val a = managed.artifactId ?: continue
             val v = managed.version?.takeIf { it.isNotBlank() } ?: continue
-            moduleConstraints.putIfAbsent(ModuleKey(g, a), v)
+            recordPlatformConstraint(ModuleKey(g, a), v, bomCoord)
+        }
+    }
+
+    private fun recordPlatformConstraint(key: ModuleKey, version: String, requestedBy: Coordinate) {
+        moduleConstraints.compute(key) { _, prev ->
+            when {
+                prev == null -> version
+                prev == version -> prev
+                MavenVersion.compareAndroidFirst(version, prev) > 0 -> {
+                    conflicts.add(
+                        VersionConflict(
+                            module = ArtifactKey(key.groupId, key.artifactId),
+                            previousVersion = prev,
+                            winningVersion = version,
+                            reason = ConflictReason.PLATFORM_CONSTRAINT,
+                            requestedBy = requestedBy
+                        )
+                    )
+                    version
+                }
+                else -> {
+                    conflicts.add(
+                        VersionConflict(
+                            module = ArtifactKey(key.groupId, key.artifactId),
+                            previousVersion = version,
+                            winningVersion = prev,
+                            reason = ConflictReason.PLATFORM_CONSTRAINT,
+                            requestedBy = requestedBy
+                        )
+                    )
+                    prev
+                }
+            }
         }
     }
 
