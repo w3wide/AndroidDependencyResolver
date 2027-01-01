@@ -3,6 +3,7 @@ package com.w3wide.resolver.http
 import com.w3wide.resolver.model.ResolutionError
 import com.w3wide.resolver.repo.MavenRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -49,7 +50,7 @@ class HttpFetcher(
         }
 
         val request = buildRequest(repository, url)
-        execute(request).use { response ->
+        executeWithRetry(repository, request).use { response ->
             when {
                 response.code == 404 -> {
                     cache?.markMissing(repository, relativePath)
@@ -91,7 +92,7 @@ class HttpFetcher(
         }
 
         val request = buildRequest(repository, url)
-        val downloaded = execute(request).use { response ->
+        val downloaded = executeWithRetry(repository, request).use { response ->
             when {
                 response.code == 404 || response.code == 401 || response.code == 403 ->
                     return@withContext FetchResult.NotFound(url, response.code)
@@ -232,6 +233,22 @@ class HttpFetcher(
         return builder.build()
     }
 
+    private suspend fun executeWithRetry(repository: MavenRepository, request: Request): Response {
+        val isJitPack = repository.normalizedUrl.contains("jitpack.io", ignoreCase = true)
+        val maxRetries = if (isJitPack) JITPACK_MAX_RETRIES else 0
+        var attempt = 0
+        while (true) {
+            val response = execute(request)
+            if (attempt < maxRetries && response.code in RETRYABLE_SERVER_CODES) {
+                response.close()
+                attempt++
+                delay(JITPACK_RETRY_DELAY_MS * attempt)
+                continue
+            }
+            return response
+        }
+    }
+
     private suspend fun execute(request: Request): Response =
         suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
@@ -255,6 +272,9 @@ class HttpFetcher(
 
     companion object {
         private const val PROGRESS_NOTIFY_BYTES = 64L * 1024L
+        private const val JITPACK_MAX_RETRIES = 2
+        private const val JITPACK_RETRY_DELAY_MS = 1500L
+        private val RETRYABLE_SERVER_CODES = setOf(500, 502, 503, 504)
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
