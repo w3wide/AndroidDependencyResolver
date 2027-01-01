@@ -27,20 +27,19 @@ class MavenVersion(val raw: String) : Comparable<MavenVersion> {
     val isJreVariant: Boolean
         get() = raw.contains("-jre", ignoreCase = true)
 
-    override fun compareTo(other: MavenVersion): Int {
-        return compareInternal(this, other, preferAndroid = false)
-    }
+    override fun compareTo(other: MavenVersion): Int =
+        compareInternal(this, other)
 
-    fun compareAndroidFirst(other: MavenVersion): Int {
-        return compareInternal(this, other, preferAndroid = true)
-    }
+    fun compareAndroidFirst(other: MavenVersion): Int =
+        compareAndroidFirst(raw, other.raw)
 
     override fun equals(other: Any?): Boolean =
         other is MavenVersion && compareTo(other) == 0
 
     override fun hashCode(): Int {
+        val trimmed = parts.dropLastWhile { it is Part.Numeric && it.value == 0L }
         var result = 1
-        for (part in parts) {
+        for (part in trimmed) {
             val partHash = when (part) {
                 is Part.Numeric -> part.value.hashCode()
                 is Part.Text -> {
@@ -62,52 +61,60 @@ class MavenVersion(val raw: String) : Comparable<MavenVersion> {
 
     companion object {
         private val SPECIAL_MEANINGS = mapOf(
-            "dev" to -1,
-            "alpha" to -2,
-            "a" to -2,
+            "dev" to -5,
+            "alpha" to -4,
+            "a" to -4,
             "beta" to -3,
             "b" to -3,
-            "milestone" to -4,
-            "m" to -4,
-            "rc" to 1,
-            "cr" to 1,
-            "snapshot" to 2,
-            "final" to 3,
-            "ga" to 4,
-            "release" to 5,
-            "sp" to 6
+            "milestone" to -2,
+            "m" to -2,
+            "rc" to -1,
+            "cr" to -1,
+            "snapshot" to 1,
+            "final" to 2,
+            "ga" to 2,
+            "release" to 2,
+            "sp" to 3
         )
 
-        fun compareAndroidFirst(a: String, b: String): Int =
-            MavenVersion(a).compareAndroidFirst(MavenVersion(b))
+        private fun stripVariantSuffix(version: String): Pair<String, Int> = when {
+            version.endsWith("-android", ignoreCase = true) -> version.dropLast(8) to 2
+            version.endsWith("-jre", ignoreCase = true) -> version.dropLast(4) to 0
+            else -> version to 1
+        }
 
-        private fun compareInternal(a: MavenVersion, b: MavenVersion, preferAndroid: Boolean): Int {
-            if (preferAndroid && a.baseVersion == b.baseVersion) {
-                if (a.isAndroidVariant && b.isJreVariant) return 1
-                if (a.isJreVariant && b.isAndroidVariant) return -1
-            }
+        fun compareAndroidFirst(a: String, b: String): Int {
+            val (baseA, rankA) = stripVariantSuffix(a)
+            val (baseB, rankB) = stripVariantSuffix(b)
+            val cmp = MavenVersion(baseA).compareTo(MavenVersion(baseB))
+            return if (cmp != 0) cmp else rankA.compareTo(rankB)
+        }
 
-            val max = minOf(a.parts.size, b.parts.size)
-            for (i in 0 until max) {
-                val pa = a.parts[i]
-                val pb = b.parts[i]
-                val cmp = compareParts(pa, pb)
+        private fun compareInternal(a: MavenVersion, b: MavenVersion): Int {
+            var ai = 0
+            var bi = 0
+            while (ai < a.parts.size && bi < b.parts.size) {
+                val cmp = compareParts(a.parts[ai], b.parts[bi])
                 if (cmp != 0) return cmp
+                ai++
+                bi++
             }
-
+            while (ai < a.parts.size && a.parts[ai] == Part.Numeric(0L)) ai++
+            while (bi < b.parts.size && b.parts[bi] == Part.Numeric(0L)) bi++
             return when {
-                a.parts.size == b.parts.size -> 0
-                a.parts.size > b.parts.size -> trailingSign(a.parts[b.parts.size])
-                else -> -trailingSign(b.parts[a.parts.size])
+                ai < a.parts.size -> trailingSign(a.parts[ai])
+                bi < b.parts.size -> -trailingSign(b.parts[bi])
+                else -> 0
             }
         }
 
         private fun trailingSign(extra: Part): Int = when (extra) {
-            is Part.Numeric -> 1
+            is Part.Numeric -> if (extra.value == 0L) 0 else 1
             is Part.Text -> {
                 val meaning = SPECIAL_MEANINGS[extra.value.lowercase(Locale.US)] ?: 0
                 when {
                     meaning >= 3 -> 1
+                    meaning == 2 -> 0
                     else -> -1
                 }
             }
@@ -199,7 +206,7 @@ object VersionRangeSelector {
         ) {
             return selectFromUnion(trimmed, available)
         }
-        return trimmed.takeIf { it in available } ?: available.lastOrNull()
+        return trimmed.takeIf { it in available }
     }
 
     private fun selectFromUnion(range: String, available: List<String>): String? {
